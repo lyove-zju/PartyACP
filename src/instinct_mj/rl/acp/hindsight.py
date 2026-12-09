@@ -45,6 +45,33 @@ def label_episode(
     return p_b * flag[..., None], flag
 
 
+def label_episode_hoi(
+    contact_force_xyz: torch.Tensor,
+    body_pos_w: torch.Tensor,
+    base_pos_w: torch.Tensor,
+    base_yaw: torch.Tensor,
+    force_threshold: float = 1.0,
+    min_segment: int = 10,
+    horizon: int = 75,
+    footprint: tuple[tuple[float, float], tuple[float, float]] = ((-0.8, 0.8), (-0.5, 0.5)),
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """3D contact-force hindsight labeling for movable-object HOI (``||F_xyz|| > force_threshold``).
+
+    Handles lateral pushes, bimanual box carries, and side grasps where horizontal forces dominate.
+    """
+    force_norm = contact_force_xyz.norm(dim=-1)  # (T, 9)
+    return label_episode(
+        contact_force_z=force_norm,
+        body_pos_w=body_pos_w,
+        base_pos_w=base_pos_w,
+        base_yaw=base_yaw,
+        force_threshold=force_threshold,
+        min_segment=min_segment,
+        horizon=horizon,
+        footprint=footprint,
+    )
+
+
 def episode_success_reference(start_phase: float, end_phase: float) -> bool:
     """Reference-tracking episode is kept if it starts at the beginning and reaches the end of the motion."""
     return start_phase <= 0.1 and end_phase >= 0.9
@@ -83,3 +110,26 @@ class HindsightReplay:
     def sample(self, n: int) -> dict[str, torch.Tensor]:
         idx = torch.randint(0, self.size, (n,), device=self.device)
         return {k: v[idx] for k, v in self.data.items()}
+
+
+class HoiHindsightReplay(HindsightReplay):
+    """GPU ring buffer for ``HoiAttentionContactPlanner`` storing terrain points + K*M object surface points."""
+
+    def __init__(self, capacity: int, num_obj_points: int, obj_pt_feat_dim: int = 9, device: str = "cpu"):
+        self.capacity, self.device = capacity, device
+        self.shapes = dict(
+            proprio=(PROPRIO_HIST_STEPS * PROPRIO_STEP_DIM,),
+            goal=(3,),
+            points=(187, 3),
+            obj_points_feat=(num_obj_points, obj_pt_feat_dim),
+            obj_points_pos=(num_obj_points, 3),
+            obj_points_valid=(num_obj_points,),
+            target_pos=(9, 3),
+            target_flag=(9,),
+        )
+        bool_keys = {"target_flag", "obj_points_valid"}
+        self.data = {
+            k: torch.zeros(capacity, *s, dtype=torch.bool if k in bool_keys else torch.float32, device=device)
+            for k, s in self.shapes.items()
+        }
+        self.ptr, self.size = 0, 0

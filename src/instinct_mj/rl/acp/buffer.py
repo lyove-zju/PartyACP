@@ -7,6 +7,7 @@ import torch
 from instinct_mj.rl.supermimic.buffer import ReplayBuffer
 from .mdp import ACT_DIM, ODO_HIST, STATE_DIM, XI_DYN_DIM
 from .motion import NUM_CONTACT
+from .hoi_world_model import OBJ_STATE_DIM
 from .vision import DepthSpec, reconstruct_depth1_stack, reconstruct_depth_stack
 
 
@@ -17,7 +18,15 @@ class ACPReplayBuffer(ReplayBuffer):
     """Steps of real history an imagination start needs: the pelvis pose history of the odometry model (the proprio histories need 4)."""
     hist_keys = ("s", "a_prev")
 
-    def __init__(self, T: int, N: int, device: str, depth_spec: DepthSpec | None = None):
+    def __init__(
+        self,
+        T: int,
+        N: int,
+        device: str,
+        depth_spec: DepthSpec | None = None,
+        max_objects: int = 0,
+        obj_prop_dim: int = 5,
+    ):
         fields = {
             "s": (STATE_DIM, torch.float32),
             "s1": (STATE_DIM, torch.float32),
@@ -62,6 +71,20 @@ class ACPReplayBuffer(ReplayBuffer):
             self.depth_history_back = depth_spec.history_back
             self.history_back = max(ODO_HIST - 1, self.depth_history_back)
             self.depth_offsets = depth_spec.frame_offsets(device)
+        self.max_objects = int(max_objects)
+        self.obj_prop_dim = int(obj_prop_dim)
+        if self.max_objects > 0:
+            fields.update(
+                {
+                    "obj_s": ((self.max_objects, OBJ_STATE_DIM), torch.float32),
+                    "obj_s1": ((self.max_objects, OBJ_STATE_DIM), torch.float32),
+                    "obj_valid": ((self.max_objects,), torch.bool),
+                    "obj_props": ((self.max_objects, self.obj_prop_dim), torch.float32),
+                    "contact_obj": (NUM_CONTACT, torch.float32),
+                }
+            )
+            self.window_keys = self.window_keys + ("obj_s", "obj_s1", "obj_valid", "obj_props", "contact_obj")
+            self.start_keys = self.start_keys + ("obj_s", "obj_valid", "obj_props")
         super().__init__(T, N, NUM_CONTACT, device, fields=fields)
         self._version = 0  # mutation counter (``add``): keys the cached complete-window tables
         self._cw_cache = None

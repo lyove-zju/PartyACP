@@ -1,0 +1,185 @@
+"""Unit tests for PartyACP multi-object HOI + visual-latent SuperMimic + dual-stream ACP planner."""
+
+from __future__ import annotations
+
+import pytest
+import torch
+
+from instinct_mj.rl.acp.buffer import ACPReplayBuffer
+from instinct_mj.rl.acp.hindsight import HoiHindsightReplay, label_episode_hoi
+from instinct_mj.rl.acp.hoi_config import ACPHoiRunnerCfg
+from instinct_mj.rl.acp.hoi_mdp import (
+    hoi_critic_features,
+    hoi_object_goal_rewards,
+    hoi_object_termination,
+    hoi_object_tracking_rewards,
+)
+from instinct_mj.rl.acp.hoi_planner import HoiAttentionContactPlanner, hoi_planner_loss
+from instinct_mj.rl.acp.hoi_world_model import (
+    OBJ_STATE_DIM,
+    MultiObjectWorldModel,
+    flatten_object_state,
+    hoi_object_wm_loss,
+    sample_box_surface_points,
+    transform_object_surface_points,
+    unflatten_object_state,
+)
+from instinct_mj.rl.acp.planner import AttentionContactPlanner
+from instinct_mj.rl.supermimic.networks import WorldModel
+
+
+def _dummy_robot_state(B: int, num_joints: int = 23):
+    p = torch.zeros(B, 3)
+    p[:, 2] = 0.8
+    R = torch.eye(3).unsqueeze(0).expand(B, 3, 3).clone()
+    v = torch.zeros(B, 3)
+    w = torch.zeros(B, 3)
+    q = torch.zeros(B, num_joints)
+    qd = torch.zeros(B, num_joints)
+    return (p, R, v, w, q, qd)
+
+
+def _dummy_obj_state(B: int, K: int):
+    p_o = torch.randn(B, K, 3) * 0.5
+    p_o[..., 2] = 0.4
+    R_o = torch.eye(3).view(1, 1, 3, 3).expand(B, K, 3, 3).clone()
+    v_o = torch.randn(B, K, 3) * 0.1
+    w_o = torch.randn(B, K, 3) * 0.1
+    return (p_o, R_o, v_o, w_o)
+
+
+def test_flatten_unflatten_object_state():
+    S_obj = _dummy_obj_state(B=4, K=3)
+    flat = flatten_object_state(S_obj)
+    assert flat.shape == (4, 3, OBJ_STATE_DIM)
+    p2, R2, v2, w2 = unflatten_object_state(flat)
+    assert torch.allclose(p2, S_obj[0], atol=1e-5)
+    assert torch.allclose(R2, S_obj[1], atol=1e-5)
+    assert torch.allclose(v2, S_obj[2], atol=1e-5)
+    assert torch.allclose(w2, S_obj[3], atol=1e-5)
+
+
+def test_multi_object_world_model_step_mask_and_bptt():
+    B, K, J, C, XI, SCAN, Z = 8, 4, 23, 9, 110, 187, 32
+    wm = MultiObjectWorldModel(
+        scan_dim=SCAN,
+        num_contact=C,
+        xi_dim=XI,
+        z_dim=Z,
+        max_objects=K,
+        obj_prop_dim=5,
+        hidden=(128, 128),
+        num_joints=J,
+    )
+    wm.set_integrator("semi_implicit", dt=0.02, decimation=4)
+
+    S_rob = _dummy_robot_state(B, J)
+    S_obj = _dummy_obj_state(B, K)
+    obj_valid = torch.tensor([[True, True, False, False]] * B)
+    obj_props = torch.ones(B, K, 5) * 0.25
+    a = torch.randn(B, J, requires_grad=True)
+    xi_n = torch.zeros(B, XI)
+    scan = torch.zeros(B, SCAN)
+    z = torch.randn(B, Z)
+
+    S_rob1, S_obj1, c_ter, c_obj, z1 = wm.step_hoi(S_rob, S_obj, obj_valid, obj_props, a, xi_n, scan, z)
+    assert S_rob1[0].shape == (B, 3)
+    assert S_obj1[0].shape == (B, K, 3)
+    assert c_ter.shape == (B, C)
+    assert c_obj.shape == (B, C)
+    assert z1.shape == (B, Z)
+
+    # Inactive objects must remain frozen at zero velocity
+    assert torch.allclose(S_obj1[2][:, 2:], torch.zeros_like(S_obj1[2][:, 2:]))
+    assert torch.allclose(S_obj1[3][:, 2:], torch.zeros_like(S_obj1[3][:, 2:]))
+
+    # BPTT gradient flows from object tracking loss back to robot action a
+    loss = hoi_object_wm_loss(S_obj1, S_obj, obj_valid)
+    rews = hoi_object_tracking_rewards(S_obj1, S_obj, obj_valid)
+    (loss - sum(rews.values()).mean()).backward()
+    assert a.grad is not None and torch.isfinite(a.grad).all()
+
+
+def test_warm_start_from_static_world_model():
+    SCAN, C, XI, Z, J, K = 187, 9, 110, 32, 23, 3
+    static_wm = WorldModel(scan_dim=SCAN, num_contact=C, xi_dim=XI, z_dim=Z, hidden=(64, 64), num_joints=J, act=torch.nn.GELU)
+    hoi_wm = MultiObjectWorldModel(scan_dim=SCAN, num_contact=C, xi_dim=XI, z_dim=Z, max_objects=K, hidden=(64, 64), num_joints=J)
+    hoi_wm.load_from_static_wm(static_wm.state_dict())
+    # Verify robot columns copied and object columns zeroed
+    old_in = static_wm.in_dim
+    assert torch.allclose(hoi_wm.net[0].weight[:, :old_in], static_wm.net[0].weight[:, :old_in])
+    assert torch.allclose(hoi_wm.net[0].weight[:, old_in : hoi_wm.in_dim], torch.zeros_like(hoi_wm.net[0].weight[:, old_in : hoi_wm.in_dim]))
+
+
+def test_hoi_planner_dual_stream_and_loss():
+    B, K, PPF = 6, 3, 6
+    M = 6 * PPF
+    planner = HoiAttentionContactPlanner(d=96, num_heads=32, obj_pt_feat_dim=9)
+    static_planner = AttentionContactPlanner(d=96, num_heads=32)
+    planner.load_from_static_planner(static_planner.state_dict())
+
+    S_rob = _dummy_robot_state(B)
+    S_obj = _dummy_obj_state(B, K)
+    obj_valid = torch.tensor([[True, False, True]] * B)
+    half_extents = torch.full((B, K, 3), 0.25)
+    local_pts, local_norms = sample_box_surface_points(half_extents, points_per_face=PPF)
+    obj_feat, obj_pos, obj_pts_valid = transform_object_surface_points(S_rob, S_obj, local_pts, local_norms, obj_valid)
+    assert obj_feat.shape == (B, K * M, 9)
+    assert obj_pos.shape == (B, K * M, 3)
+    assert obj_pts_valid.shape == (B, K * M)
+
+    proprio = torch.randn(B, 375)
+    goal = torch.randn(B, 3)
+    terrain_pts = torch.randn(B, 187, 3)
+
+    out = planner.forward_hoi(proprio, goal, terrain_pts, obj_feat, obj_pts_valid)
+    assert out["alpha"].shape == (B, 9, 187 + K * M)
+    assert out["occ_logit"].shape == (B, 9)
+    # Masked-out object points must receive exactly 0 attention weight
+    invalid_alpha = out["alpha"][:, :, 187:][~obj_pts_valid[:, None, :].expand(-1, 9, -1)]
+    assert torch.allclose(invalid_alpha, torch.zeros_like(invalid_alpha))
+
+    targets, valid = planner.decode_hoi(out, terrain_pts, obj_pos, k=1)
+    assert targets.shape == (B, 9, 3) and valid.shape == (B, 9)
+
+    tgt_pos = torch.randn(B, 9, 3) * 0.3
+    tgt_flag = torch.randint(0, 2, (B, 9)).bool()
+    loss, info = hoi_planner_loss(out, terrain_pts, obj_pos, obj_pts_valid, tgt_pos, tgt_flag)
+    assert torch.isfinite(loss) and "affordance" in info and "occupancy" in info
+
+
+def test_hoi_hindsight_and_stage3_rewards():
+    T = 100
+    # Horizontal-only force (pushing a box laterally) must trigger contact in label_episode_hoi
+    f_xyz = torch.zeros(T, 9, 3)
+    f_xyz[20:40, 7, 0] = 15.0  # left_hand horizontal push (F_z == 0!)
+    body_pos = torch.zeros(T, 9, 3)
+    body_pos[:, 7, 0] = 0.4
+    base_pos = torch.zeros(T, 3)
+    base_yaw = torch.zeros(T)
+    tgt_pos, tgt_flag = label_episode_hoi(f_xyz, body_pos, base_pos, base_yaw)
+    assert tgt_flag[10, 7].item() is True
+    assert torch.allclose(tgt_pos[10, 7], torch.tensor([0.4, 0.0, 0.0]), atol=1e-5)
+
+    # Stage 3 soft vs hard goal rewards + termination + critic features
+    B, K = 4, 2
+    S_rob = _dummy_robot_state(B)
+    S_obj = _dummy_obj_state(B, K)
+    obj_valid = torch.ones(B, K, dtype=torch.bool)
+    obj_props = torch.ones(B, K, 5) * 0.2
+    rew_soft = hoi_object_goal_rewards(S_obj, S_obj[0], S_obj[1], obj_valid, hard=False)
+    rew_hard = hoi_object_goal_rewards(S_obj, S_obj[0], S_obj[1], obj_valid, hard=True)
+    assert (rew_hard["place_obj_at_goal"] > 0.99).all()
+    assert (rew_soft["place_obj_at_goal"] > 0.5).all()
+    term = hoi_object_termination(S_obj, S_obj, obj_valid, hard=False)
+    assert (term < 0.01).all()
+    cf = hoi_critic_features(S_rob, S_obj, obj_valid, obj_props, S_obj[0], S_obj[1])
+    assert cf.shape[0] == B
+
+    # Buffer & HoiHindsightReplay smoke test
+    buf = ACPReplayBuffer(T=32, N=4, device="cpu", max_objects=K, obj_prop_dim=5)
+    assert "obj_s" in buf.window_keys and "contact_obj" in buf.window_keys
+    rep = HoiHindsightReplay(capacity=64, num_obj_points=K * 36, device="cpu")
+    assert len(rep) == 0
+    cfg = ACPHoiRunnerCfg()
+    assert cfg.max_objects == 4
