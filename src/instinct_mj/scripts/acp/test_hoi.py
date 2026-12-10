@@ -100,10 +100,42 @@ def test_multi_object_world_model_step_mask_and_bptt():
     assert a.grad is not None and torch.isfinite(a.grad).all()
 
 
-def test_warm_start_from_static_world_model():
+def test_object_velocity_gate_keeps_sliding_deceleration_and_contact_gradient():
+    model = MultiObjectWorldModel(0, 9, 0, max_objects=1, hidden=(16, 16), object_velocity_gate=True)
+    model.set_integrator("semi_implicit", dt=0.02, decimation=4)
+    bias = model.net[-1].bias
+    contact = model.wm_out + model.obj_out_dim + model.single_contact_dim
+    rotation = torch.eye(3).expand(2, 1, 3, 3)
+    speed = torch.tensor([[[0.0, 0.0, 0.0]], [[0.2, 0.0, 0.0]]], requires_grad=True)
+    box = torch.zeros(2, 1, 3), rotation, speed, torch.zeros_like(speed)
+    rob = _dummy_robot_state(2)
+    valid, props = torch.ones(2, 1, dtype=torch.bool), torch.ones(2, 1, 5)
+    action, empty = torch.zeros(2, 23), torch.empty(2, 0)
+    with torch.no_grad():
+        bias[model.wm_out] = -0.1
+        bias[contact:] = -8.0
+        bias[contact] = -6.0
+    _, next_box, _, _, _ = model.step_hoi(rob, box, valid, props, action, empty, empty)
+    next_speed = next_box[2][:, 0, 0]
+    assert next_speed[0].abs() < 0.001
+    assert 0.099 < next_speed[1] < 0.102
+    next_speed[0].backward()
+    assert torch.isfinite(speed.grad).all()
+    assert bias.grad[contact] < 0
+    with torch.no_grad():
+        bias[contact] = 6.0
+        _, next_box, _, _, _ = model.step_hoi(rob, box, valid, props, action, empty, empty)
+        assert next_box[2][0, 0, 0] < -0.099
+    ungated = MultiObjectWorldModel(0, 9, 0, max_objects=1, hidden=(16, 16))
+    ungated.load_state_dict(model.state_dict(), strict=True)
+
+
+@pytest.mark.parametrize("object_velocity_gate", [False, True])
+def test_warm_start_from_static_world_model(object_velocity_gate):
     SCAN, C, XI, Z, J, K = 187, 9, 110, 32, 23, 3
     static_wm = WorldModel(scan_dim=SCAN, num_contact=C, xi_dim=XI, z_dim=Z, hidden=(64, 64), num_joints=J, act=torch.nn.GELU)
-    hoi_wm = MultiObjectWorldModel(scan_dim=SCAN, num_contact=C, xi_dim=XI, z_dim=Z, max_objects=K, hidden=(64, 64), num_joints=J)
+    hoi_wm = MultiObjectWorldModel(scan_dim=SCAN, num_contact=C, xi_dim=XI, z_dim=Z, max_objects=K, hidden=(64, 64),
+                                   num_joints=J, object_velocity_gate=object_velocity_gate)
     hoi_wm.load_from_static_wm(static_wm.state_dict())
     # Verify robot columns copied and object columns zeroed
     old_in = static_wm.in_dim

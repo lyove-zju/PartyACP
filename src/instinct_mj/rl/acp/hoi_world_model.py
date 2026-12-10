@@ -196,6 +196,8 @@ class MultiObjectWorldModel(WorldModel):
         hidden=(2048, 2048, 2048),
         num_joints: int = 23,
         act=nn.GELU,
+        *,
+        object_velocity_gate: bool = False,
     ):
         self.max_objects = max_objects
         self.obj_prop_dim = obj_prop_dim
@@ -203,6 +205,7 @@ class MultiObjectWorldModel(WorldModel):
         self.obj_in_dim = max_objects * (OBJ_FEAT_DIM + obj_prop_dim)
         self.obj_out_dim = max_objects * OBJ_OUT_DIM
         self.single_contact_dim = num_contact
+        self.object_velocity_gate = object_velocity_gate
 
         # Dual-channel contact logits: [terrain_contact (num_contact), object_contact (num_contact)]
         super().__init__(
@@ -331,6 +334,15 @@ class MultiObjectWorldModel(WorldModel):
         S_rob_next = (p1, R1, v + dv_w, w + mv(R, dw), q + dt * (qd + c * dqd), qd + dqd)
 
         # 2) Movable objects semi-implicit Euler integration (masked by obj_valid)
+        if self.object_velocity_gate:
+            # The shared contact head activates every valid object. The
+            # motion term is per object so a separated, sliding box can slow.
+            p_contact = c_obj_logits.amax(dim=-1).sigmoid()[:, None, None]
+            speed = v_o.norm(dim=-1, keepdim=True) / 0.05
+            angular_speed = w_o.norm(dim=-1, keepdim=True) / 0.5
+            p_moving = torch.tanh(speed + angular_speed)
+            gate = p_contact + (1.0 - p_contact) * p_moving
+            d_obj = d_obj * gate
         mask = obj_valid.float().unsqueeze(-1)  # (B, K, 1)
         dv_o_b = d_obj[..., :3] * mask
         dw_o_b = d_obj[..., 3:] * mask

@@ -29,7 +29,7 @@ def hoi_object_tracking_rewards(
     has_obj = (mask.sum(dim=-1) > 0).float()
 
     pos_err = ((p_h - p_r) ** 2).sum(dim=-1)
-    ori_err = rot_angle_sq(mm(R_h.transpose(-1, -2), R_r))
+    ori_err = rot_angle_sq(R_h, R_r)
     vel_err = ((v_h - v_r) ** 2).sum(dim=-1)
     ang_err = ((w_h - w_r) ** 2).sum(dim=-1)
 
@@ -82,7 +82,7 @@ def hoi_object_goal_rewards(
         moving_ok = torch.sigmoid((v_to_goal - 0.05) / tau_vel) * torch.sigmoid((v_cap - v_norm) / tau_vel)
 
     move_obj = (1.0 - at_xy) * moving_ok + at_xy * at_z
-    ori_err = rot_angle_sq(mm(R_o.transpose(-1, -2), obj_goal_R))
+    ori_err = rot_angle_sq(R_o, obj_goal_R)
     place_obj = at_xy * at_z * torch.exp(-ori_err / (ori_sigma**2))
 
     return {
@@ -105,7 +105,7 @@ def hoi_object_termination(
     p_h, R_h, _, _ = S_obj_hat
     p_r, R_r, _, _ = S_obj_ref
     pos_ratio = (p_h - p_r).norm(dim=-1) / pos_thresh
-    ori_ratio = rot_angle_sq(mm(R_h.transpose(-1, -2), R_r)).clamp_min(0.0).sqrt() / ori_thresh
+    ori_ratio = rot_angle_sq(R_h, R_r).clamp_min(0.0).sqrt() / ori_thresh
     ratio = torch.maximum(pos_ratio, ori_ratio)
     ratio = torch.where(obj_valid, ratio, torch.zeros_like(ratio))
     max_ratio = ratio.max(dim=-1).values
