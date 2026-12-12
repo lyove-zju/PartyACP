@@ -187,6 +187,8 @@ class ACPRunner:
     policy_obs_dim = POLICY_OBS_DIM
     depth_start = POLICY_OBS_DIM
     wm_amp_dtype = None
+    auxiliary_obs_dim = 0
+    auxiliary_critic_dim = 0
 
     def __init__(self, env, train_cfg: dict, log_dir: str | None = None, device: str = "cuda:0"):
         """``train_cfg`` = the task agent cfg ``to_dict()``: ``policy`` / ``normalizers`` plus the flat ``ACPRunnerCfg`` hyperparameters."""
@@ -262,7 +264,7 @@ class ACPRunner:
             if c["planner_checkpoint"]:
                 self.planner.load_state_dict(torch.load(c["planner_checkpoint"], map_location=device, weights_only=True))
         if self.has_tracker_scan and not self.has_depth:
-            assert self.policy_obs_dim == POLICY_OBS_DIM
+            assert self.policy_obs_dim == POLICY_OBS_DIM + self.auxiliary_obs_dim
         assert env.num_actions == ACT_DIM
         self.N = env.num_envs
         self.it = 0
@@ -361,7 +363,7 @@ class ACPRunner:
                 raise ValueError("wm_ref_contacts / wm_contact_feedback are not supported with depth_image visual latents.")
             self.wm = ContactInputWorldModel(wm_in, NUM_CONTACT, self.mdp.xi_dim, spec=self.wm_contact_spec, num_joints=NUM_J, act=nn.GELU).to(device)
         else:
-            self.wm = WorldModel(wm_in, NUM_CONTACT, self.mdp.xi_dim, self.z_dim, num_joints=NUM_J, act=nn.GELU).to(device)  # official build_mlp: Linear -> LayerNorm -> GELU
+            self.wm = self.make_world_model(wm_in)
         self.wm.denormalize_output = False  # official Dynamics: the network predicts the physical increments directly
         self.wm.set_integrator("semi_implicit", dt=self.mdp.dt, decimation=int(self.unwrapped.cfg.decimation))  # official GenCoordRepresentation.apply_prediction
         print(f"[world model] semi-implicit integration: dt {self.mdp.dt}, substep coefficient {self.wm.substep_c:.4f}" + (f", visual latent z_dim {self.z_dim}" if self.has_depth else ""), flush=True)
@@ -370,18 +372,19 @@ class ACPRunner:
         self.wm_modules = [self.wm, self.depth_enc, self.latent_dec] if self.has_depth else [self.wm]
         self.wm_params = [p for m in self.wm_modules for p in m.parameters()]
         self.camera = self.unwrapped.scene["camera"] if self.has_depth else None
-        self.critic = Critic(self.mdp.critic_dim(), hidden=[int(h) for h in c["critic_hidden"].split(",")], act=nn.GELU, layer_norm=True, normalize_input=False).to(device)  # official: LN + GELU on the raw features
+        self.critic = Critic(self.mdp.critic_dim() + self.auxiliary_critic_dim, hidden=[int(h) for h in c["critic_hidden"].split(",")], act=nn.GELU, layer_norm=True, normalize_input=False).to(device)  # official: LN + GELU on the raw features
         self.wm_nominal = tuple(float(x) for x in c["wm_nominal"].split(","))
         assert len(self.wm_nominal) == 4, "wm_nominal: root position, root rotation, joint position, joint velocity"
         self.opt_wm = MuonAdam(self.wm_modules, c["lr"])
         self.opt_v = MuonAdam([self.critic], c["lr"])
         self.v_max = None  # the analytic value bound of the current objective (set by every policy update)
         # the inputs contain exact height scans: floor the scan std of the input normalizers (see ScanFloorRunningNorm; no clipping)
-        wm_scan = slice(self.wm.in_dim - self.mdp.critic_scan_dim - ACT_DIM - wm_extra, self.wm.in_dim - ACT_DIM - wm_extra)
+        xi0 = 12 + 3 * NUM_J  # invariant state, action, xi_n, then context
+        scan_start = xi0 + self.mdp.xi_dim + 1  # the context starts with the pelvis height
+        wm_scan = slice(scan_start, scan_start + self.mdp.critic_scan_dim)
         critic_scan = slice(self.mdp.critic_dim() - self.mdp.xi_dim - self.mdp.critic_scan_dim, self.mdp.critic_dim() - self.mdp.xi_dim)
         if not self.wm_contact_spec:
             self.wm.in_norm = ScanFloorRunningNorm(self.wm.in_dim, wm_scan).to(device)
-        xi0 = 12 + 3 * NUM_J  # WM inputs: invariant state (12 + 2 NUM_J), action (NUM_J), xi_n, context
         self.wm.in_norm.set_passthrough(slice(xi0, xi0 + self.mdp.xi_dim))  # the DR context enters the WM as encoded by its ranges (no second, running normalization)
         # learned termination head d_ω(ŝ, g) (SuperMimic Sec. 3.2) of the "learned" / "union" imagination: built (and trained) only then, so the default runs consume the same random numbers as before
         self.term_head = self.opt_term = None
@@ -490,6 +493,26 @@ class ACPRunner:
     def make_buffer(self) -> ACPReplayBuffer:
         c = self.cfg
         return ACPReplayBuffer(c["buffer_steps"], self.N, self.device, depth_spec=self.depth_spec)
+
+    def make_world_model(self, context_dim: int) -> WorldModel:
+        return WorldModel(context_dim, NUM_CONTACT, self.mdp.xi_dim, self.z_dim,
+                          num_joints=NUM_J, act=nn.GELU).to(self.device)
+
+    def extend_world_model_inputs(self, inputs: torch.Tensor, state: tuple, ctx: dict) -> torch.Tensor:
+        return inputs
+
+    def start_imagination_aux(self, start: dict):
+        return None
+
+    def imagine_aux_step(self, state, fk, action, previous_action, xi_n, aux):
+        raise NotImplementedError
+
+    def imagination_aux_obs(self, state, aux):
+        raise NotImplementedError
+
+    def imagination_aux_objective(self, rollout):
+        """Return per-step extra rewards, reward terms, and critic features at states 0..H."""
+        raise NotImplementedError
 
     def encode_depth(self, depth: torch.Tensor, *, amp: bool = False) -> torch.Tensor:
         """Encode depth stacks ``(B, C, H, W)`` in ``[0, 1]`` with the policy's depth CNN, using the exact ``pol_norm``
@@ -704,6 +727,7 @@ class ACPRunner:
             _sim_stats = torch.compile(_sim_stats)  # collection: world-model input normalizer statistics of every real transition
             self.kin.forward = torch.compile(self.kin.forward, dynamic=True)  # forward kinematics: also called uncompiled by every collection step
         self.wm_rollout, self.wm_err, self.reward_term, self.critic_input = _wm_rollout, _wm_err, _reward_term, _critic_input
+        self.wm_context = _ctx
         self.observe, self.push, self.assemble, self.step_wm, self.sim_stats, self.fk_all = _observe, _push, _assemble, _step_wm, _sim_stats, _fk_all
 
     def value_bound(self, V: torch.Tensor, v_max: float | None = None) -> torch.Tensor:
@@ -859,6 +883,7 @@ class ACPRunner:
                 wm_in = self.sim_stats(S, a, a_prev, xi_n, wm_cmd, wm_contact0)
             else:
                 wm_in = self.sim_stats(S, a, a_prev, xi_n)
+            wm_in = self.extend_world_model_inputs(wm_in, S, ctx)
             if defer_norm:
                 pending_norm.append((obs_in.detach().clone(), wm_in.detach().clone()))
             else:
@@ -1165,6 +1190,8 @@ class ACPRunner:
             z = self.encode_depth(s["depth"]).detach() if self.has_depth else None
         ep0 = s["ep_step"].float()
         S0, f0 = S, f
+        aux = self.start_imagination_aux(s)
+        aux_history = [aux] if aux is not None else []
         wm_contact0 = s["wm_contact0"] if self.wm_contact_feedback else None
         eps_rep = c["imagine_ref_replay_eps"]
         Su, Reps = [], []  # the states continued from (the reference where the deviation exceeded ``eps_rep``) and where that happened
@@ -1187,6 +1214,8 @@ class ACPRunner:
                 Ptgt.append((targets_to_world(*mdp.estimated_pose(pelvis_hist, odo_delay, odo_drift), ptgt), pvalid))
                 choice = (use, ptgt)
             obs = self.assemble(o_hist, scan, tgt, valid, goal_noisy, choice)
+            if aux is not None:
+                obs = torch.cat((obs, self.imagination_aux_obs(S, aux)), -1)
             a = self.actor_action(obs, z)
             if c["imagine_action_noise"] > 0:
                 a = a + c["imagine_action_noise"] * torch.randn_like(a)
@@ -1195,7 +1224,10 @@ class ACPRunner:
                 step_args += (None, None, z)
             elif self.wm_contact_spec:
                 step_args += (obs[:, self.targets_slice].detach() if self.wm_ref_contacts else None, wm_contact0)
-            if c["checkpoint_imagination"] and torch.is_grad_enabled():
+            if aux is not None:
+                step_out, aux = self.imagine_aux_step(S, fk, a, a_prev, xi_n, aux)
+                aux_history.append(aux)
+            elif c["checkpoint_imagination"] and torch.is_grad_enabled():
                 step_out = torch.utils.checkpoint.checkpoint(self.step_wm, *step_args, use_reentrant=False)
             else:
                 step_out = self.step_wm(*step_args)
@@ -1225,7 +1257,7 @@ class ACPRunner:
             Ptgt.append((targets_to_world(*mdp.estimated_pose(pelvis_hist, odo_delay, odo_drift), ptgt), pvalid))
         return {"S0": S0, "f0": f0, "S": S, "f": f, "phase": phase, "origin": origin, "xi": xi, "xi_n": xi_n, "Ss": Ss, "As": As,
                 "Aps": Aps, "Aps2": Aps2, "Fs": Fs, "Ls": Ls, "Gs": Gs, "Ptgt": Ptgt, "Hard": Hard, "lp_hist": lp_hist, "ep0": ep0, "eta_rew": eta_rew, "plan_rew": plan_rew,
-                "Su": Su, "Reps": Reps, "fk0": fk0, "Fk": Fk, "Fkc": Fkc}  # fmt: skip
+                "Su": Su, "Reps": Reps, "fk0": fk0, "Fk": Fk, "Fkc": Fkc, "aux_history": aux_history}  # fmt: skip
 
     def _wmres_cut(self, im: dict):
         """wmres: the truncation of the imagination BPTT (``research/glm_proposal.md`` §3 / §5, AHAC-style).
@@ -1367,6 +1399,11 @@ class ACPRunner:
         qd_start = torch.cat((S0[5].unsqueeze(0), torch.stack([St[5] for St in Sc[:-1]])), 0).flatten(0, 1)  # joint velocities at the transition starts
         r, d, terms = self.reward_term(S_all, qd_start, flat(Fs), rep(phase), rep(origin), flat(As), flat(Aps), flat(Aps2), rep(xi), flat(Ls),
                                        im["lp_hist"], im["ep0"], planned, eta_rew, HZ, fk_all)  # fmt: skip
+        aux_critic0 = aux_critic1 = None
+        if im["aux_history"]:
+            aux_reward, aux_terms, aux_critic0, aux_critic1 = self.imagination_aux_objective(im)
+            r = r + aux_reward
+            terms.update(aux_terms)
         if replay:
             d = mdp.soft_termination(S_cont, flat(Fs), rep(origin), rep(phase), fk=fk_cont)
         if c["imagine_link_hazard_eps"] > 0:  # leaving the reference by more than eps is a failure in the imagination too (as the injection of the real env)
@@ -1379,8 +1416,9 @@ class ACPRunner:
         def feats_at(rows):  # critic_input of rows of the flattened states 1..H (rows: slice or index tensor)
             if X1 is not None:
                 return X1[rows]
-            return self.critic_input(tuple(x[rows] for x in S_cont), flat(Fs)[rows], rep(phase)[rows], rep(origin)[rows], rep(xi_n)[rows], G1[rows, :3], G1[rows, 3],
-                                     tuple(x[rows] for x in fk_cont))  # fmt: skip
+            features = self.critic_input(tuple(x[rows] for x in S_cont), flat(Fs)[rows], rep(phase)[rows], rep(origin)[rows], rep(xi_n)[rows], G1[rows, :3], G1[rows, 3],
+                                         tuple(x[rows] for x in fk_cont))  # fmt: skip
+            return torch.cat((features, aux_critic1[rows]), -1) if aux_critic1 is not None else features
 
         d, term_stats = self.apply_term_source(d, X1)
         r, d = r.view(HZ, B), d.view(HZ, B)
@@ -1419,6 +1457,8 @@ class ACPRunner:
         if not c["no_critic"]:
             with torch.no_grad():  # states 0..H: the features of 1..H are the (detached) ones above, only the start state is new
                 X0 = self.critic_input(S0, f0, phase, origin, xi_n, Gs[0][:, :3], Gs[0][:, 3], im["fk0"])
+                if aux_critic0 is not None:
+                    X0 = torch.cat((X0, aux_critic0), -1)
                 X = torch.cat((X0.unsqueeze(0), (feats_at(slice(None)) if X1 is None else X1.detach()).view(HZ, B, -1)), 0)
                 V = self.critic(X)  # raw values inside the lambda return (official), the targets are clamped at v_max
                 targets = lambda_return_targets(rews, dones, V, c["gamma"], c["lam"]).clamp(max=v_max)  # (H, B)

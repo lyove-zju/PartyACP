@@ -35,6 +35,13 @@ OBJ_FEAT_DIM = 16
 OBJ_OUT_DIM = 6
 
 
+def _smooth_speed(velocity: torch.Tensor) -> torch.Tensor:
+    """Smooth the norm near zero in fp32 and preserve zero at rest."""
+    eps = 1e-6
+    squared = velocity.float().square().sum(dim=-1, keepdim=True)
+    return squared / ((squared + eps**2).sqrt() + eps)
+
+
 def flatten_object_state(
     S_obj: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
 ) -> torch.Tensor:
@@ -338,8 +345,8 @@ class MultiObjectWorldModel(WorldModel):
             # The shared contact head activates every valid object. The
             # motion term is per object so a separated, sliding box can slow.
             p_contact = c_obj_logits.amax(dim=-1).sigmoid()[:, None, None]
-            speed = v_o.norm(dim=-1, keepdim=True) / 0.05
-            angular_speed = w_o.norm(dim=-1, keepdim=True) / 0.5
+            speed = _smooth_speed(v_o) / 0.05
+            angular_speed = _smooth_speed(w_o) / 0.5
             p_moving = torch.tanh(speed + angular_speed)
             gate = p_contact + (1.0 - p_contact) * p_moving
             d_obj = d_obj * gate

@@ -2,7 +2,7 @@
 
 import torch
 
-from instinct_mj.tasks.acp.hoi_scene import BOX_CONTACT_SENSOR, BOX_ENTITY, AcpBoxCfg
+from instinct_mj.tasks.acp.hoi_scene import BOX_CONTACT_SENSOR, BOX_ENTITY, AcpBoxCfg, box_state_from_scene
 from .buffer import ACPReplayBuffer
 from .planner import CONTACT_LINKS
 from .runner import ACPRunner
@@ -24,8 +24,7 @@ class AcpBoxCollector(ACPRunner):
         return ACPReplayBuffer(self.cfg["buffer_steps"], self.N, self.device, depth_spec=self.depth_spec, max_objects=1)
 
     def box_state(self) -> torch.Tensor:
-        data = self.box.data
-        return torch.cat((data.root_link_pose_w, data.root_link_vel_w), dim=-1).unsqueeze(1)
+        return box_state_from_scene(self.unwrapped)
 
     def box_contact_force(self) -> torch.Tensor:
         """World force at the strongest substep for each ACP contact link."""
@@ -38,7 +37,8 @@ class AcpBoxCollector(ACPRunner):
 
     def before_reset(self, ctx: dict, done: torch.Tensor, terminated: torch.Tensor, contact: torch.Tensor) -> None:
         ctx["obj_s1"] = self.box_state()
-        ctx["contact_obj"] = (self.box_contact_force().norm(dim=-1) > self.reader.contact_threshold).float()
+        threshold = self.cfg.get("hoi_contact_force_threshold", self.reader.contact_threshold)
+        ctx["contact_obj"] = (self.box_contact_force().norm(dim=-1) > threshold).float()
 
     def buffer_fields(self, ctx: dict) -> dict:
         return ctx

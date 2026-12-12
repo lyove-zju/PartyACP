@@ -24,8 +24,12 @@ class ACPHoiRunnerCfg(ACPRunnerCfg):
     """Weight of ``hoi_object_wm_loss`` relative to robot generalized-coordinate WM loss."""
     obj_contact_loss_weight: float = 0.5
     """Weight of the 9-link object-contact BCE head in the world-model update."""
+    object_velocity_gate: bool = False
+    """Gate object increments with the predicted contact and the current object speed."""
     hoi_warm_start_wm: str = ""
     """Optional path to a static-terrain ACP sidecar checkpoint for zero-init warm start of MultiObjectWorldModel."""
+    hoi_warm_start_actor: str = ""
+    """Optional flat ACP model_*.pt checkpoint. Expand the actor and policy normalization for the box observation."""
 
     # ---- HOI reward weights (Stage 1/2 tracking & Stage 3 goal reaching) ----
     w_track_obj_pos: float = 2.5

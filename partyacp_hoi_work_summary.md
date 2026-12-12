@@ -6,7 +6,15 @@
 - 单箱场景通过独立重置、接触检测和 Replay Buffer 验证。单箱检查入口为 `python -m instinct_mj.scripts.acp.check_hoi_box <TerrainMotion目录>`。
 - 用原生 MuJoCo 中带骨盆辅助的 G1 推箱场景采集 75 个完整回合、6,000 条转移，按回合划分 60 个训练和 15 个验证回合。随后从 488 个状态生成八步动作分叉，同一父回合的所有分支保留在同一集合。
 - 在相同分叉数据上，Soft-OR 门控将 8 步静止漂移 RMSE 从 5.34 mm 降到 1.19 mm。推动段位置和速度误差分别比同轮动作屏蔽模型低 16.2% 和 12.8%。稳定接触的三档八步定向差分均为 39/40 同向。
-- 门控默认关闭，旧检查点和静态世界模型热启动仍兼容。7 项 HOI 单测通过。上述结果来自单箱仿真，HOI Runner 仍待集成和验证。
+- 门控默认关闭，旧检查点和静态世界模型热启动仍兼容。7 项 HOI 单测通过。
+- Step 6 的单箱任务 `Instinct-ACP-Box-Track-G1-v1` 接入了 ACP Runner。Actor 和训练用 Critic 读取箱子状态及目标，世界模型联合拟合机器人、箱子和接触。在 16 环境下从静态 ACP 世界模型热启动，启用 BF16 网络计算和 32 步 BPTT，完成 10 轮冒烟训练。箱子奖励对首步动作的梯度有限且非零。此实验验证训练闭环，推箱成功率仍待评估。
+
+复跑单箱冒烟时，使用原版 ACP 的 `acp_state_*.pt` 侧车检查点。脚本从完整 TerrainMotion 数据集选择平地片段，并核对真实箱子接触、参数更新和动作梯度。
+
+```bash
+uv run python -m instinct_mj.scripts.acp.check_hoi_runner \
+  "<TerrainMotion dataset directory>" "<static ACP acp_state_*.pt>" "<output directory>"
+```
 
 以下为 `51bbefb` 阶段的初始实现记录。
 

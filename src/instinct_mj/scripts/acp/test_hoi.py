@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 import torch
+from instinct_rl.modules.normalizer import EmpiricalNormalization
 
 from instinct_mj.rl.acp.buffer import ACPReplayBuffer
 from instinct_mj.rl.acp.hindsight import HoiHindsightReplay, label_episode_hoi
@@ -15,6 +16,7 @@ from instinct_mj.rl.acp.hoi_mdp import (
     hoi_object_tracking_rewards,
 )
 from instinct_mj.rl.acp.hoi_planner import HoiAttentionContactPlanner, hoi_planner_loss
+from instinct_mj.rl.acp.hoi_warm_start import expand_flat_actor
 from instinct_mj.rl.acp.hoi_world_model import (
     OBJ_STATE_DIM,
     MultiObjectWorldModel,
@@ -141,6 +143,34 @@ def test_warm_start_from_static_world_model(object_velocity_gate):
     old_in = static_wm.in_dim
     assert torch.allclose(hoi_wm.net[0].weight[:, :old_in], static_wm.net[0].weight[:, :old_in])
     assert torch.allclose(hoi_wm.net[0].weight[:, old_in : hoi_wm.in_dim], torch.zeros_like(hoi_wm.net[0].weight[:, old_in : hoi_wm.in_dim]))
+
+
+def test_static_actor_warm_start_preserves_actions_and_normalizer():
+    def actor_critic(width):
+        model = torch.nn.Module()
+        model.actor = torch.nn.Sequential(torch.nn.Linear(width, 8), torch.nn.ELU(), torch.nn.Linear(8, 2))
+        model.critic = torch.nn.Linear(3, 1)
+        model.std = torch.nn.Parameter(torch.tensor([0.4, 0.7]))
+        return model
+
+    old, new = actor_critic(4), actor_critic(7)
+    old_norm, new_norm = EmpiricalNormalization(4), EmpiricalNormalization(7)
+    old_norm.update(torch.randn(64, 4) * 2 + 1)
+    old_norm.eval()
+    new_norm.eval()
+    critic_before = new.critic.weight.detach().clone()
+    obs = torch.randn(16, 7)
+    checkpoint = {"model_state_dict": old.state_dict(), "policy_normalizer_state_dict": old_norm.state_dict()}
+    expand_flat_actor(new, new_norm, checkpoint, 4, obs)
+    torch.testing.assert_close(new.actor(new_norm(obs)), old.actor(old_norm(obs[:, :4])))
+    obs[:, 4:] += 100
+    torch.testing.assert_close(new.actor(new_norm(obs)), old.actor(old_norm(obs[:, :4])))
+    assert torch.count_nonzero(new.actor[0].weight[:, 4:]) == 0
+    torch.testing.assert_close(new_norm.mean[4:], torch.zeros(3))
+    torch.testing.assert_close(new_norm._var[..., 4:], torch.ones(1, 3))
+    assert new_norm.count == old_norm.count
+    torch.testing.assert_close(new.std, old.std)
+    torch.testing.assert_close(new.critic.weight, critic_before)
 
 
 def test_hoi_planner_dual_stream_and_loss():
