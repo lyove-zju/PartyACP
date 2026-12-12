@@ -9,7 +9,7 @@ from mjlab.envs.mdp import reset_root_state_uniform
 from mjlab.managers import EventTermCfg, ObservationTermCfg, RewardTermCfg, SceneEntityCfg
 from mjlab.sensor import ContactMatch, ContactSensorCfg
 
-from instinct_mj.rl.acp.hoi_mdp import hoi_object_goal_rewards
+from instinct_mj.rl.acp.hoi_mdp import object_goal_motion
 from instinct_mj.rl.acp.hoi_world_model import OBJ_FEAT_DIM, object_invariant_features, unflatten_object_state
 from instinct_mj.rl.acp.planner import CONTACT_LINKS
 from instinct_mj.rl.supermimic.rotations import mv, quat_to_mat, yaw_mat
@@ -18,7 +18,8 @@ from .acp_env_cfg import AcpTrackEnvCfg
 BOX_ENTITY = "hoi_box"
 BOX_CONTACT_SENSOR = "hoi_box_contact"
 BOX_OBSERVATION_DIM = OBJ_FEAT_DIM + 5 + 3
-BOX_REWARD_NAMES = ("move_obj2goal", "place_obj_at_goal")
+BOX_REWARD_WEIGHTS = {"move_obj2goal": 15.0, "place_obj_at_goal": 20.0, "stop_obj_at_goal": 20.0}
+BOX_REWARD_NAMES = tuple(BOX_REWARD_WEIGHTS)
 
 
 @dataclass(frozen=True)
@@ -110,8 +111,19 @@ def observe_box(env, box: AcpBoxCfg):
 
 
 def box_rewards(obj, goal, valid, *, hard=False):
-    goal_rotation = torch.eye(3, device=goal.device, dtype=goal.dtype).expand(*valid.shape, 3, 3)
-    return hoi_object_goal_rewards(obj, goal, goal_rotation, valid, hard=hard, xy_thresh=0.08)
+    """Keep a position gradient at high speed and reward braking near the goal."""
+    position, _, velocity, _ = obj
+    move, _, _ = object_goal_motion(position, velocity, goal, xy_thresh=0.15, v_cap=0.7, hard=hard)
+    distance_sq = (position[..., :2] - goal[..., :2]).square().sum(-1)
+    speed_sq = velocity[..., :2].square().sum(-1)
+    place = torch.exp(-distance_sq / 0.25**2)
+    stop = place * torch.exp(-speed_sq / 0.15**2)
+    weights = valid.float() / valid.sum(-1, keepdim=True).clamp_min(1)
+    return {
+        "move_obj2goal": (move * weights).sum(-1),
+        "place_obj_at_goal": (place * weights).sum(-1),
+        "stop_obj_at_goal": (stop * weights).sum(-1),
+    }
 
 
 def reward_box(env, box: AcpBoxCfg, term: str):
@@ -123,5 +135,5 @@ def reward_box(env, box: AcpBoxCfg, term: str):
 def add_acp_box_objective(cfg: AcpTrackEnvCfg, box: AcpBoxCfg) -> None:
     add_acp_box(cfg, box)
     cfg.observations["policy"].terms["hoi_box"] = ObservationTermCfg(func=observe_box, params={"box": box})
-    for name, weight in zip(BOX_REWARD_NAMES, (30.0, 20.0)):
+    for name, weight in BOX_REWARD_WEIGHTS.items():
         cfg.rewards["rewards"][name] = RewardTermCfg(func=reward_box, params={"box": box, "term": name}, weight=weight)

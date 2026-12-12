@@ -114,7 +114,7 @@ def train(args):
 
 
 @torch.no_grad()
-def evaluate(checkpoint, seed):
+def evaluate(checkpoint, seed, *, include_speed=False):
     env, vec = make_env(EVAL_ENVS, seed)
     try:
         runner = AcpBoxRunner(vec, load_instinct_rl_cfg(TASK).to_dict(), device="cuda:0")
@@ -126,15 +126,18 @@ def evaluate(checkpoint, seed):
         direction = goal_direction(runner.box_cfg)
         ended = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
         lengths, progress, distances, contacts = (torch.zeros_like(ended, dtype=torch.float32) for _ in range(4))
+        final_speed = torch.zeros_like(distances)
         for _ in range(env.max_episode_length + 2):
             obs, _, done, _ = vec.step(actor(obs))
-            position = runner.box_state()[:, 0, :3]
+            box_state = runner.box_state()[:, 0]
+            position = box_state[:, :3]
             hit = (runner.box_contact_force().norm(dim=-1) > 1).any(-1)
             lengths += ~ended
             contacts += hit & ~ended
             new_end = done.bool() & ~ended
             progress[new_end] = (position[new_end, :2] - initial[new_end, :2]) @ direction
             distances[new_end] = (position[new_end] - goal[new_end]).norm(dim=-1)
+            final_speed[new_end] = box_state[new_end, 7:9].norm(dim=-1)
             ended |= new_end
             if ended.all():
                 break
@@ -144,8 +147,9 @@ def evaluate(checkpoint, seed):
                 obs = torch.where(done.bool()[:, None], reset_obs, obs)
         if not ended.all():
             raise RuntimeError("Evaluation did not finish every first episode.")
-        assert torch.isfinite(progress).all() and torch.isfinite(distances).all()
-        return torch.stack((lengths, progress, distances, contacts), -1).cpu()
+        values = torch.stack((lengths, progress, distances, contacts, final_speed), -1).cpu()
+        assert torch.isfinite(values).all()
+        return values if include_speed else values[:, :4]
     finally:
         env.close()
 
@@ -153,18 +157,22 @@ def evaluate(checkpoint, seed):
 def evaluate_checkpoints(output, iterations):
     results = {"seeds": EVAL_SEEDS, "envs_per_seed": EVAL_ENVS}
     for iteration in (0, iterations):
-        per_seed = {seed: evaluate(output / f"model_{iteration}.pt", seed) for seed in EVAL_SEEDS}
-        length, progress, distance, contacts = torch.cat(list(per_seed.values())).unbind(-1)
+        per_seed = {seed: evaluate(output / f"model_{iteration}.pt", seed, include_speed=True) for seed in EVAL_SEEDS}
+        length, progress, distance, contacts, speed = torch.cat(list(per_seed.values())).unbind(-1)
+        placed = distance < 0.15
         results[str(iteration)] = dict(
             episodes=len(length), episode_length_steps=length.mean().item(),
             goal_axis_displacement_cm=100 * progress.mean().item(),
             final_goal_distance_cm=100 * distance.mean().item(),
             displacement_success=int((progress >= 0.25).sum()),
-            goal_success=int((distance < 0.15).sum()),
+            goal_success=int(placed.sum()),
+            low_speed_success=int((placed & (speed <= 0.15)).sum()),
+            overshoots=int((progress >= 0.60).sum()),
             contact_rate=(contacts.sum() / length.sum()).item(),
-            per_seed={str(seed): rows.tolist() for seed, rows in per_seed.items()},
+            per_seed={str(seed): rows[:, :4].tolist() for seed, rows in per_seed.items()},
+            final_speed_xy_m_s={str(seed): rows[:, 4].tolist() for seed, rows in per_seed.items()},
         )
-        print("[box eval]", iteration, {k: v for k, v in results[str(iteration)].items() if k != "per_seed"}, flush=True)
+        print("[box eval]", iteration, {k: v for k, v in results[str(iteration)].items() if not isinstance(v, dict)}, flush=True)
     (output / "eval.json").write_text(json.dumps(results, indent=2), encoding="utf-8")
 
 

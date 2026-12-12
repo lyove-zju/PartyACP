@@ -28,6 +28,7 @@ from instinct_mj.rl.acp.hoi_world_model import (
 )
 from instinct_mj.rl.acp.planner import AttentionContactPlanner
 from instinct_mj.rl.supermimic.networks import WorldModel
+from instinct_mj.tasks.acp.hoi_scene import box_rewards
 
 
 def _dummy_robot_state(B: int, num_joints: int = 23):
@@ -48,6 +49,27 @@ def _dummy_obj_state(B: int, K: int):
     v_o = torch.randn(B, K, 3) * 0.1
     w_o = torch.randn(B, K, 3) * 0.1
     return (p_o, R_o, v_o, w_o)
+
+
+def test_box_goal_shaping_and_braking_gradients():
+    position = torch.zeros(5, 1, 3)
+    position[:, 0, 0] = torch.tensor([0.0, 0.10, 0.25, 0.25, 0.0])
+    velocity = torch.zeros_like(position)
+    velocity[:, 0, 0] = torch.tensor([0.0, -0.15, -0.70, -0.71, 0.0])
+    goal = torch.zeros_like(position)
+    valid = torch.tensor([[True], [True], [True], [True], [False]])
+    obj = (position.requires_grad_(), torch.eye(3).expand(5, 1, 3, 3), velocity.requires_grad_(), torch.zeros_like(velocity))
+    hard = box_rewards(obj, goal, valid, hard=True)
+    soft = box_rewards(obj, goal, valid)
+    torch.testing.assert_close(hard["move_obj2goal"], torch.tensor([1., 1., 1., 0., 0.]))
+    for name in ("place_obj_at_goal", "stop_obj_at_goal"):
+        torch.testing.assert_close(soft[name], hard[name], rtol=0, atol=0)
+        assert soft[name][0] == 1 and soft[name][-1] == 0
+    torch.testing.assert_close(soft["place_obj_at_goal"][2], torch.exp(torch.tensor(-1.)))
+    torch.testing.assert_close(soft["stop_obj_at_goal"][1], torch.exp(torch.tensor(-1.16)))
+    dp, dv = torch.autograd.grad((soft["place_obj_at_goal"] + soft["stop_obj_at_goal"]).sum(), (position, velocity))
+    assert torch.isfinite(dp).all() and torch.isfinite(dv).all()
+    assert dp[3, 0, 0] < 0 and dv[1, 0, 0] > 0
 
 
 def test_flatten_unflatten_object_state():

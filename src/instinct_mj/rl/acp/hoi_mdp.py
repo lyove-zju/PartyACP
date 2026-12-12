@@ -41,6 +41,25 @@ def hoi_object_tracking_rewards(
     }
 
 
+def object_goal_motion(p_o, v_o, goal, *, xy_thresh, v_cap, hard, z_thresh=0.10, tau_pos=0.05, tau_vel=0.05):
+    """Per-object motion reward and proximity gates shared by tracking and box placement."""
+    delta = goal[..., :2] - p_o[..., :2]
+    d_xy = delta.norm(dim=-1)
+    direction = delta / d_xy.clamp_min(1e-4).unsqueeze(-1)
+    v_to_goal = (v_o[..., :2] * direction).sum(dim=-1)
+    v_norm = v_o[..., :2].norm(dim=-1)
+    dz = (goal[..., 2] - p_o[..., 2]).abs()
+    if hard:
+        at_xy = (d_xy < xy_thresh).float()
+        at_z = (dz < z_thresh).float()
+        moving_ok = ((v_to_goal > 0.05) & (v_norm <= v_cap)).float()
+    else:
+        at_xy = torch.sigmoid((xy_thresh - d_xy) / tau_pos)
+        at_z = torch.sigmoid((z_thresh - dz) / tau_pos)
+        moving_ok = torch.sigmoid((v_to_goal - 0.05) / tau_vel) * torch.sigmoid((v_cap - v_norm) / tau_vel)
+    return (1.0 - at_xy) * moving_ok + at_xy * at_z, at_xy, at_z
+
+
 def hoi_object_goal_rewards(
     S_obj_hat: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
     obj_goal_pos: torch.Tensor,
@@ -65,23 +84,10 @@ def hoi_object_goal_rewards(
     denom = mask.sum(dim=-1).clamp_min(1.0)
     has_goal = (mask.sum(dim=-1) > 0).float()
 
-    d_xy_vec = obj_goal_pos[..., :2] - p_o[..., :2]
-    d_xy = d_xy_vec.norm(dim=-1)                  # (B, K)
-    dir_xy = d_xy_vec / d_xy.clamp_min(1e-4).unsqueeze(-1)
-    v_to_goal = (v_o[..., :2] * dir_xy).sum(dim=-1)
-    v_norm = v_o[..., :2].norm(dim=-1)
-    dz = (obj_goal_pos[..., 2] - p_o[..., 2]).abs()
-
-    if hard:
-        at_xy = (d_xy < xy_thresh).float()
-        at_z = (dz < z_thresh).float()
-        moving_ok = ((v_to_goal > 0.05) & (v_norm <= v_cap)).float()
-    else:
-        at_xy = torch.sigmoid((xy_thresh - d_xy) / tau_pos)
-        at_z = torch.sigmoid((z_thresh - dz) / tau_pos)
-        moving_ok = torch.sigmoid((v_to_goal - 0.05) / tau_vel) * torch.sigmoid((v_cap - v_norm) / tau_vel)
-
-    move_obj = (1.0 - at_xy) * moving_ok + at_xy * at_z
+    move_obj, at_xy, at_z = object_goal_motion(
+        p_o, v_o, obj_goal_pos, xy_thresh=xy_thresh, v_cap=v_cap, hard=hard,
+        z_thresh=z_thresh, tau_pos=tau_pos, tau_vel=tau_vel,
+    )
     ori_err = rot_angle_sq(R_o, obj_goal_R)
     place_obj = at_xy * at_z * torch.exp(-ori_err / (ori_sigma**2))
 
