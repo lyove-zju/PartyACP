@@ -66,6 +66,7 @@ class AcpBoxRunner(AcpBoxCollector):
         return MultiObjectWorldModel(
             context_dim, NUM_CONTACT, self.mdp.xi_dim, max_objects=1,
             num_joints=NUM_J, object_velocity_gate=self.cfg["object_velocity_gate"],
+            decoupled_object_dynamics=self.cfg.get("decoupled_object_dynamics", False),
         ).to(self.device)
 
     def warm_start_world_model(self, checkpoint):

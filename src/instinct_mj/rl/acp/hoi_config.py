@@ -26,6 +26,8 @@ class ACPHoiRunnerCfg(ACPRunnerCfg):
     """Weight of the 9-link object-contact BCE head in the world-model update."""
     object_velocity_gate: bool = False
     """Gate object increments with the predicted contact and the current object speed."""
+    decoupled_object_dynamics: bool = False
+    """Separate object-only free motion from contact increments. Takes precedence over object_velocity_gate."""
     hoi_warm_start_wm: str = ""
     """Optional path to a static-terrain ACP sidecar checkpoint for zero-init warm start of MultiObjectWorldModel."""
     hoi_warm_start_actor: str = ""

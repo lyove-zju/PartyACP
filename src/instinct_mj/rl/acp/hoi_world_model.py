@@ -205,6 +205,7 @@ class MultiObjectWorldModel(WorldModel):
         act=nn.GELU,
         *,
         object_velocity_gate: bool = False,
+        decoupled_object_dynamics: bool = False,
     ):
         self.max_objects = max_objects
         self.obj_prop_dim = obj_prop_dim
@@ -213,6 +214,7 @@ class MultiObjectWorldModel(WorldModel):
         self.obj_out_dim = max_objects * OBJ_OUT_DIM
         self.single_contact_dim = num_contact
         self.object_velocity_gate = object_velocity_gate
+        self.decoupled_object_dynamics = decoupled_object_dynamics
 
         # Dual-channel contact logits: [terrain_contact (num_contact), object_contact (num_contact)]
         super().__init__(
@@ -232,12 +234,17 @@ class MultiObjectWorldModel(WorldModel):
             c_start = self.wm_out + self.obj_out_dim
             self.net[-1].bias[c_start : c_start + self.num_contact] = -3.0
         self.denormalize_output = False  # Official semi-implicit ACP path
+        self.obj_free_net = None
+        if decoupled_object_dynamics:
+            self.obj_free_net = mlp(10 + obj_prop_dim, [64, 64], OBJ_OUT_DIM, act=nn.GELU, layer_norm=True)
+            nn.init.zeros_(self.obj_free_net[-1].weight)
+            nn.init.zeros_(self.obj_free_net[-1].bias)
 
     def load_from_static_wm(self, state: dict[str, torch.Tensor]) -> None:
         """Warm-start from a static-terrain ``WorldModel`` checkpoint by zero-initializing object columns/heads."""
         dst = self.state_dict()
         old_in = state["in_norm.mean"].numel()
-        if old_in == self.in_dim and state["net.9.weight"].shape == dst["net.9.weight"].shape:
+        if old_in == self.in_dim:
             self.load_state_dict(state)
             return
 
@@ -249,8 +256,8 @@ class MultiObjectWorldModel(WorldModel):
 
         with torch.no_grad():
             # Input normalization: copy base robot+scan stats; keep object stats at mean=0, var=1
-            for k in ("in_norm.mean", "in_norm.var"):
-                merged = dst[k].clone()
+            for k, default in (("in_norm.mean", 0.0), ("in_norm.var", 1.0)):
+                merged = torch.full_like(dst[k], default)
                 merged[:old_in] = state[k]
                 dst[k] = merged
             dst["in_norm.count"] = state["in_norm.count"].clone()
@@ -272,11 +279,16 @@ class MultiObjectWorldModel(WorldModel):
                 elif k in ("z_mean", "z_std", "dz_std") and k in dst and dst[k].shape == v.shape:
                     dst[k] = v.clone()
 
-            # Output layer: copy robot dynamics, terrain contact head, and z head; leave object & obj_contact at init
+            # Restore the initial object heads even when reusing an already trained model.
             w_last_src = state[f"net.{last_idx}.weight"]
             b_last_src = state[f"net.{last_idx}.bias"]
-            w_last = dst[f"net.{last_idx}.weight"].clone()
-            b_last = dst[f"net.{last_idx}.bias"].clone()
+            w_last = torch.zeros_like(dst[f"net.{last_idx}.weight"])
+            b_last = torch.zeros_like(dst[f"net.{last_idx}.bias"])
+            if self.obj_free_net is not None:
+                free_last = len(self.obj_free_net) - 1
+                for key in ("weight", "bias"):
+                    name = f"obj_free_net.{free_last}.{key}"
+                    dst[name] = torch.zeros_like(dst[name])
 
             # Robot state increments
             w_last[: self.wm_out] = w_last_src[: self.wm_out]
@@ -285,6 +297,7 @@ class MultiObjectWorldModel(WorldModel):
             c_dst = self.wm_out + self.obj_out_dim
             c_src = self.wm_out
             c_n = self.single_contact_dim
+            b_last[c_dst + c_n : c_dst + 2 * c_n] = -3.0
             w_last[c_dst : c_dst + c_n] = w_last_src[c_src : c_src + c_n]
             b_last[c_dst : c_dst + c_n] = b_last_src[c_src : c_src + c_n]
             # Visual latent head
@@ -341,15 +354,23 @@ class MultiObjectWorldModel(WorldModel):
         S_rob_next = (p1, R1, v + dv_w, w + mv(R, dw), q + dt * (qd + c * dqd), qd + dqd)
 
         # 2) Movable objects semi-implicit Euler integration (masked by obj_valid)
-        if self.object_velocity_gate:
+        if self.obj_free_net is not None or self.object_velocity_gate:
             # The shared contact head activates every valid object. The
             # motion term is per object so a separated, sliding box can slow.
             p_contact = c_obj_logits.amax(dim=-1).sigmoid()[:, None, None]
             speed = _smooth_speed(v_o) / 0.05
             angular_speed = _smooth_speed(w_o) / 0.5
             p_moving = torch.tanh(speed + angular_speed)
-            gate = p_contact + (1.0 - p_contact) * p_moving
-            d_obj = d_obj * gate
+            if self.obj_free_net is not None:
+                # Object-frame gravity and velocities are invariant to world yaw.
+                # The shared free branch has no action or robot input. A false
+                # positive in the contact head can still transmit an action gradient.
+                Rt = R_o.transpose(-1, -2)
+                free = torch.cat((p_o[..., 2:3], -R_o[..., 2, :], mv(Rt, v_o), mv(Rt, w_o), obj_props), -1)
+                d_obj = p_moving * run_mlp(self.obj_free_net, free) + p_contact * d_obj
+            else:
+                gate = p_contact + (1.0 - p_contact) * p_moving
+                d_obj = d_obj * gate
         mask = obj_valid.float().unsqueeze(-1)  # (B, K, 1)
         dv_o_b = d_obj[..., :3] * mask
         dw_o_b = d_obj[..., 3:] * mask

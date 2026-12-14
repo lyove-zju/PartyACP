@@ -154,13 +154,85 @@ def test_object_velocity_gate_keeps_sliding_deceleration_and_contact_gradient():
     ungated.load_state_dict(model.state_dict(), strict=True)
 
 
-@pytest.mark.parametrize("object_velocity_gate", [False, True])
-def test_warm_start_from_static_world_model(object_velocity_gate):
+def test_decoupled_slide_and_action_gradient():
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(71)
+        model = MultiObjectWorldModel(0, 9, 0, max_objects=1, hidden=(32, 32), decoupled_object_dynamics=True)
+    model.set_integrator("semi_implicit", dt=0.02, decimation=4)
+    head = model.net[-1]
+    with torch.no_grad():
+        # Ensure the contact increment actually depends on the action.
+        head.weight[model.wm_out, 0] = 0.3
+        head.bias[-9:] = -60
+        model.obj_free_net[-1].bias[0] = -0.02
+    rob = _dummy_robot_state(2)
+    v = torch.tensor([[[0., 0., 0.]], [[0.4, 0., 0.]]], requires_grad=True)
+    box = torch.zeros_like(v), torch.eye(3).expand(2, 1, 3, 3), v, torch.zeros_like(v)
+    valid, props = torch.ones(2, 1, dtype=torch.bool), torch.ones(2, 1, 5)
+    a, empty = torch.zeros(2, 23, requires_grad=True), torch.empty(2, 0)
+    state = rob
+    obj = box
+    for _ in range(8):
+        state, obj, *_ = model.step_hoi(state, obj, valid, props, a, empty, empty)
+    speed = obj[2][:, 0, 0]
+    assert speed[0].abs() < 1e-12 and 0.239 < speed[1] < 0.241
+    ga, gv, gf = torch.autograd.grad(speed.sum(), (a, v, model.obj_free_net[-1].bias))
+    assert ga.abs().max() < 1e-12 and torch.isfinite(gv).all() and gf[0] > 7
+    with torch.no_grad():
+        head.bias[-9:] = 30
+    _, pushed, *_ = model.step_hoi(rob, box, valid, props, a, empty, empty)
+    assert torch.autograd.grad(pushed[2].sum(), a)[0].norm() > 1e-5
+
+
+def test_free_object_frame_and_mask():
+    model = MultiObjectWorldModel(0, 9, 0, max_objects=2, hidden=(16, 16),
+                                  object_velocity_gate=True, decoupled_object_dynamics=True)
+    model.set_integrator("semi_implicit", dt=0.02, decimation=4)
+    with torch.no_grad():
+        model.net[-1].bias[-9:] = -60
+        model.obj_free_net[-1].weight.fill_(0.01)
+    valid = torch.tensor([[True, False]])
+    props = torch.ones(1, 2, 5)
+    action, empty = torch.zeros(1, 23), torch.empty(1, 0)
+    pos, rot, vel, ang = _dummy_obj_state(1, 2)
+    yaw = torch.tensor([[0., -1., 0.], [1., 0., 0.], [0., 0., 1.]])
+    shifted = pos @ yaw.T + torch.tensor([3., 5., 0.]), yaw @ rot, vel @ yaw.T, ang @ yaw.T
+    def step(obj):
+        return model.step_hoi(_dummy_robot_state(1), obj, valid, props, action, empty, empty)[1]
+    original, transformed = step((pos, rot, vel, ang)), step(shifted)
+    for k in (2, 3):
+        torch.testing.assert_close(transformed[k], original[k] @ yaw.T)
+        assert torch.count_nonzero(original[k][:, 1]) == 0
+
+
+@pytest.mark.parametrize("object_velocity_gate,decoupled", [(False, False), (True, False), (False, True)])
+def test_warm_start_from_static_world_model(object_velocity_gate, decoupled):
     SCAN, C, XI, Z, J, K = 187, 9, 110, 32, 23, 3
     static_wm = WorldModel(scan_dim=SCAN, num_contact=C, xi_dim=XI, z_dim=Z, hidden=(64, 64), num_joints=J, act=torch.nn.GELU)
     hoi_wm = MultiObjectWorldModel(scan_dim=SCAN, num_contact=C, xi_dim=XI, z_dim=Z, max_objects=K, hidden=(64, 64),
-                                   num_joints=J, object_velocity_gate=object_velocity_gate)
+                                   num_joints=J, object_velocity_gate=object_velocity_gate,
+                                   decoupled_object_dynamics=decoupled)
+    with torch.no_grad():
+        hoi_wm.net[-1].bias.fill_(1.0)
+        if decoupled:
+            hoi_wm.obj_free_net[-1].weight.fill_(1.0)
+            hoi_wm.obj_free_net[-1].bias.fill_(1.0)
     hoi_wm.load_from_static_wm(static_wm.state_dict())
+    obj_start = hoi_wm.wm_out
+    obj_stop = obj_start + hoi_wm.obj_out_dim
+    assert torch.count_nonzero(hoi_wm.net[-1].bias[obj_start:obj_stop]) == 0
+    assert (hoi_wm.net[-1].bias[obj_stop + C:obj_stop + 2 * C] == -3).all()
+    restored = MultiObjectWorldModel(SCAN, C, XI, z_dim=Z, max_objects=K, hidden=(64, 64),
+                                     decoupled_object_dynamics=decoupled)
+    restored.load_state_dict(hoi_wm.state_dict(), strict=True)
+    if decoupled:
+        assert hoi_wm.obj_free_net[0].in_features == 15
+        assert torch.count_nonzero(hoi_wm.obj_free_net(torch.randn(2, K, 15))) == 0
+        assert not any(k.startswith("obj_free_net.") for k in static_wm.state_dict())
+        assert torch.count_nonzero(hoi_wm.net[-1].weight[hoi_wm.wm_out:hoi_wm.wm_out + K * 6]) == 0
+    else:
+        assert hoi_wm.obj_free_net is None
+        assert not any(k.startswith("obj_free_net.") for k in hoi_wm.state_dict())
     # Verify robot columns copied and object columns zeroed
     old_in = static_wm.in_dim
     assert torch.allclose(hoi_wm.net[0].weight[:, :old_in], static_wm.net[0].weight[:, :old_in])
