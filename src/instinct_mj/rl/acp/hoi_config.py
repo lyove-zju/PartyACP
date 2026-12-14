@@ -28,8 +28,16 @@ class ACPHoiRunnerCfg(ACPRunnerCfg):
     """Gate object increments with the predicted contact and the current object speed."""
     decoupled_object_dynamics: bool = False
     """Separate object-only free motion from contact increments. Takes precedence over object_velocity_gate."""
+    object_contact_geometry: bool = False
+    """Add a shared box/link geometry residual to the object contact logits."""
+    object_contact_spheres: bool = False
+    """Use the simplified G1 collision spheres for the geometry residual instead of link origins."""
+    calibrate_contact_geometry: bool = False
+    """Normalize the contact features, add a one-step gap forecast and supervise the geometry logits."""
+    geometry_bce_weight: float = 0.25
+    """Auxiliary per-link BCE coefficient when calibrate_contact_geometry is enabled."""
     hoi_warm_start_wm: str = ""
-    """Optional path to a static-terrain ACP sidecar checkpoint for zero-init warm start of MultiObjectWorldModel."""
+    """Static ACP sidecar for zero-init transfer, or a raw decoupled HOI state dict to retain both object branches."""
     hoi_warm_start_actor: str = ""
     """Optional flat ACP model_*.pt checkpoint. Expand the actor and policy normalization for the box observation."""
 

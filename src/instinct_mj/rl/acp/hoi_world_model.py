@@ -25,6 +25,8 @@ from instinct_mj.rl.supermimic.rotations import (
     yaw_mat,
 )
 
+from .kinematics import ACPKinematics
+
 ROOT_ORI_SCALE = math.sqrt(0.5)
 
 # Flat per-object state in replay buffer: pos(3) + quat_wxyz(4) + lin_vel(3) + ang_vel(3)
@@ -189,6 +191,80 @@ def transform_object_surface_points(
     return feat_flat, pts_b_flat, valid_km
 
 
+def box_link_features(link_p, link_v, S_obj, half_extents):
+    """Return (B, K, links, 6) point-to-box features in the box frame.
+
+    Link origins are point proxies, not the robot collision surfaces. Closing
+    speed is positive on approach. At an interior point project to the nearest
+    face; ties use the first axis and the positive face at zero.
+    """
+    p, R, v, w = S_obj
+    Rt = R.transpose(-1, -2).unsqueeze(2)
+    local = mv(Rt, link_p[:, None] - p[:, :, None])
+    h = half_extents.unsqueeze(2)
+    q = local.abs() - h
+    face, axis = q.max(-1, keepdim=True)
+    face_n = torch.zeros_like(q).scatter(-1, axis, 1.0) * torch.where(local < 0, -1.0, 1.0)
+    offset = local - local.clamp(-h, h)
+    sq = offset.square().sum(-1, keepdim=True)
+    outside_n = offset / sq.clamp_min(1e-12).sqrt()
+    normal = torch.where(sq > 1e-12, outside_n, face_n)
+    sdf = _smooth_speed(offset) + face.clamp_max(0)
+    surface = local - offset - face.clamp_max(0) * face_n
+    # Rotate the relative motion into box coordinates before taking the cross product.
+    relative = mv(Rt, link_v[:, None] - v[:, :, None]) - torch.linalg.cross(
+        mv(Rt, w[:, :, None]), surface
+    )
+    closing = -(relative * normal).sum(-1, keepdim=True)
+    tangent = _smooth_speed(relative + closing * normal)
+    return torch.cat((sdf, normal, closing, tangent), -1)
+
+
+def scaled_contact_features(features: torch.Tensor, dt: float) -> torch.Tensor:
+    """Scale distance and speeds, then extrapolate the signed gap by one control step."""
+    gap, normal, closing, tangent = features.split((1, 3, 1, 1), -1)
+    return torch.cat((gap / 0.05, normal, closing / 0.5, tangent / 0.5, (gap - dt * closing) / 0.05), -1)
+
+
+class BoxContactSpheres(nn.Module):
+    """Select the closest collision sphere independently for each (box, link)."""
+
+    def __init__(self, fits):
+        super().__init__()
+        centers, radii = zip(*fits)
+        self.sizes = tuple(len(r) for r in radii)
+        if not all(self.sizes) or any(len(c) != len(r) for c, r in zip(centers, radii)):
+            raise ValueError("Each contact link needs matching, nonempty sphere centers and radii.")
+        self.register_buffer("centers", torch.cat([torch.as_tensor(c, dtype=torch.float32) for c in centers]))
+        self.register_buffer("radii", torch.cat([torch.as_tensor(r, dtype=torch.float32) for r in radii]))
+        owner = torch.repeat_interleave(torch.arange(len(fits)), torch.tensor(self.sizes))
+        self.register_buffer("owner", owner, persistent=False)
+
+    @classmethod
+    def simplified_g1(cls):
+        from .body_spheres import load
+        from .planner import CONTACT_LINKS
+
+        fitted = load(simplified=True)
+        return cls([fitted[name] for name in CONTACT_LINKS])
+
+    def forward(self, fk, S_obj, half_extents):
+        p, R, v, w = fk
+        offset = mv(R[:, self.owner], self.centers)
+        centers = p[:, self.owner] + offset
+        speeds = v[:, self.owner] + torch.linalg.cross(w[:, self.owner], offset)
+        features = box_link_features(centers, speeds, S_obj, half_extents)
+        gap = features[..., 0] - self.radii
+        # A hard minimum is piecewise differentiable. Gather all six features
+        # from the same sphere, including its rigid-body velocity.
+        chunks = []
+        for d, f in zip(gap.split(self.sizes, -1), features.split(self.sizes, -2)):
+            distance, idx = d.min(-1, keepdim=True)
+            selected = f[..., 1:].gather(-2, idx.unsqueeze(-1).expand(-1, -1, 1, 5)).squeeze(-2)
+            chunks.append(torch.cat((distance, selected), -1))
+        return torch.stack(chunks, -2)
+
+
 class MultiObjectWorldModel(WorldModel):
     """Differentiable world model for robot + up to K movable rigid bodies + visual latent z."""
 
@@ -206,6 +282,9 @@ class MultiObjectWorldModel(WorldModel):
         *,
         object_velocity_gate: bool = False,
         decoupled_object_dynamics: bool = False,
+        contact_kinematics: ACPKinematics | None = None,
+        contact_spheres: BoxContactSpheres | None = None,
+        calibrate_contact_geometry: bool = False,
     ):
         self.max_objects = max_objects
         self.obj_prop_dim = obj_prop_dim
@@ -239,13 +318,46 @@ class MultiObjectWorldModel(WorldModel):
             self.obj_free_net = mlp(10 + obj_prop_dim, [64, 64], OBJ_OUT_DIM, act=nn.GELU, layer_norm=True)
             nn.init.zeros_(self.obj_free_net[-1].weight)
             nn.init.zeros_(self.obj_free_net[-1].bias)
+        self.contact_kinematics = contact_kinematics
+        self.calibrate_contact_geometry = calibrate_contact_geometry
+        if calibrate_contact_geometry and contact_kinematics is None:
+            raise ValueError("Calibrated geometry requires contact kinematics.")
+        if contact_spheres is not None and (contact_kinematics is None or len(contact_spheres.sizes) != num_contact):
+            raise ValueError("Sphere geometry needs FK and matching contact links.")
+        self.contact_spheres = contact_spheres
+        self.contact_geometry_net = None
+        if contact_kinematics is not None:
+            if contact_kinematics.num_primary != num_contact or obj_prop_dim < 3:
+                raise ValueError("Geometry head requires one FK point per contact link and three half-extents.")
+            self.contact_geometry_net = mlp(7 if calibrate_contact_geometry else 6, [32, 32], 1, act=nn.GELU, layer_norm=True)
+            nn.init.zeros_(self.contact_geometry_net[-1].weight)
+            nn.init.zeros_(self.contact_geometry_net[-1].bias)
+
+    def load_hoi_weights(self, state: dict[str, torch.Tensor]) -> None:
+        """Transfer a missing or six-input geometry head while strictly checking all other keys."""
+        first = "contact_geometry_net.0.weight"
+        if self.calibrate_contact_geometry and first in state and state[first].shape == (32, 6):
+            # Preserve legacy logits by undoing the input scaling in the first
+            # layer. The newly added forecast column starts with zero weight.
+            weight = state[first]
+            expanded = weight.new_zeros(32, 7)
+            expanded[:, :6] = weight * weight.new_tensor([0.05, 1., 1., 1., 0.5, 0.5])
+            state = {**state, first: expanded}
+        if self.contact_geometry_net is not None and not any(k.startswith("contact_geometry_net.") for k in state):
+            state = dict(state)
+            if self.contact_spheres is not None:
+                state.update(self.contact_spheres.state_dict(prefix="contact_spheres."))
+            last = len(self.contact_geometry_net) - 1
+            for k, tensor in self.contact_geometry_net.state_dict().items():
+                state[f"contact_geometry_net.{k}"] = torch.zeros_like(tensor) if k.startswith(f"{last}.") else tensor
+        self.load_state_dict(state, strict=True)
 
     def load_from_static_wm(self, state: dict[str, torch.Tensor]) -> None:
         """Warm-start from a static-terrain ``WorldModel`` checkpoint by zero-initializing object columns/heads."""
         dst = self.state_dict()
         old_in = state["in_norm.mean"].numel()
         if old_in == self.in_dim:
-            self.load_state_dict(state)
+            self.load_hoi_weights(state)
             return
 
         old_w0 = state["net.0.weight"]
@@ -308,7 +420,7 @@ class MultiObjectWorldModel(WorldModel):
             dst[f"net.{last_idx}.weight"] = w_last
             dst[f"net.{last_idx}.bias"] = b_last
 
-        self.load_state_dict(dst)
+        self.load_hoi_weights({k: v for k, v in dst.items() if not k.startswith("contact_geometry_net.")})
 
     def step_hoi(
         self,
@@ -320,6 +432,8 @@ class MultiObjectWorldModel(WorldModel):
         xi_n: torch.Tensor,
         scan: torch.Tensor,
         z: torch.Tensor | None = None,
+        *,
+        return_geometry: bool = False,
     ):
         """One differentiable world-model step for robot + K movable objects + visual latent."""
         if self.integrator != "semi_implicit":
@@ -342,6 +456,21 @@ class MultiObjectWorldModel(WorldModel):
         logits = y[..., c_start : c_start + self.num_contact]
         c_terrain_logits = logits[..., : self.single_contact_dim]
         c_obj_logits = logits[..., self.single_contact_dim :]
+        by_object = c_obj_logits[:, None, :]
+        if return_geometry and self.contact_geometry_net is None:
+            raise ValueError("Geometry logits requested without a geometry head.")
+        if self.contact_geometry_net is not None:
+            fk = self.contact_kinematics.forward(*S_rob)
+            if self.contact_spheres is None:
+                features = box_link_features(fk[0], fk[2], S_obj, obj_props[..., :3])
+            else:
+                features = self.contact_spheres(fk, S_obj, obj_props[..., :3])
+            if self.calibrate_contact_geometry:
+                features = scaled_contact_features(features, self.dt)
+            correction = run_mlp(self.contact_geometry_net, features).squeeze(-1)
+            by_object = (by_object + correction).masked_fill(~obj_valid[..., None], -1e4)
+            # Preserve the public (B, links) output for the existing any-object labels.
+            c_obj_logits = by_object.amax(dim=1)
         z1 = None if self.z_dim == 0 else z + y[..., c_start + self.num_contact :] * self.dz_std
 
         c, dt = self.substep_c, self.dt
@@ -355,9 +484,8 @@ class MultiObjectWorldModel(WorldModel):
 
         # 2) Movable objects semi-implicit Euler integration (masked by obj_valid)
         if self.obj_free_net is not None or self.object_velocity_gate:
-            # The shared contact head activates every valid object. The
-            # motion term is per object so a separated, sliding box can slow.
-            p_contact = c_obj_logits.amax(dim=-1).sigmoid()[:, None, None]
+            # Each object has its own link maximum when geometry is enabled.
+            p_contact = by_object.amax(dim=-1, keepdim=True).sigmoid()
             speed = _smooth_speed(v_o) / 0.05
             angular_speed = _smooth_speed(w_o) / 0.5
             p_moving = torch.tanh(speed + angular_speed)
@@ -381,7 +509,73 @@ class MultiObjectWorldModel(WorldModel):
         w_o1 = (w_o + mv(R_o, dw_o_b)) * mask
         S_obj_next = (p_o1, R_o1, v_o1, w_o1)
 
-        return S_rob_next, S_obj_next, c_terrain_logits, c_obj_logits, z1
+        result = S_rob_next, S_obj_next, c_terrain_logits, c_obj_logits, z1
+        if return_geometry:
+            # Auxiliary supervision uses the same any-object link labels as the main head.
+            geo_logits = correction.masked_fill(~obj_valid[..., None], -1e4).amax(1)
+            return (*result, torch.where(obj_valid.any(-1, keepdim=True), geo_logits, 0.0))
+        return result
+
+
+def hoi_branch_response_loss(
+    position: torch.Tensor,
+    velocity: torch.Tensor,
+    target_position: torch.Tensor,
+    target_velocity: torch.Tensor,
+    sigma_p: float = 0.02,
+    sigma_v: float = 0.2,
+) -> torch.Tensor:
+    """Compare paired position and velocity responses over the whole window.
+
+    Inputs have shape (pairs, 2, time, xyz). Both branches must share the
+    initial simulator state and use opposite perturbations in the same order.
+    """
+    if position.ndim != 4 or position.shape[1] != 2 or position.shape[-1] != 3:
+        raise ValueError("Expected (pairs, 2, time, 3) branch trajectories.")
+    if any(x.shape != position.shape for x in (velocity, target_position, target_velocity)):
+        raise ValueError("All branch trajectories must have the same shape.")
+    if sigma_p <= 0 or sigma_v <= 0:
+        raise ValueError("Branch response scales must be positive.")
+
+    def error(pred, target, scale):
+        delta = (pred[:, 0] - pred[:, 1]) - (target[:, 0] - target[:, 1])
+        return (delta / scale).square().sum(-1).mean()
+
+    return error(position, target_position, sigma_p) + error(velocity, target_velocity, sigma_v)
+
+
+def hoi_object_contact_bce(logits: torch.Tensor, contact: torch.Tensor) -> torch.Tensor:
+    """Unreduced BCE for the max-over-links gate used in object integration."""
+    if logits.shape != contact.shape or logits.ndim < 1 or logits.shape[-1] == 0:
+        raise ValueError("Expected matching contact tensors with a nonempty link axis.")
+    return nn.functional.binary_cross_entropy_with_logits(
+        logits.float().amax(-1), contact.float().amax(-1), reduction="none"
+    )
+
+
+def hoi_ghost_response_loss(
+    position: torch.Tensor,
+    velocity: torch.Tensor,
+    any_hit: torch.Tensor,
+    sigma_p: float = 0.005,
+    sigma_v: float = 0.05,
+) -> torch.Tensor:
+    """Penalize paired response only for fully isolated, same-start trajectories.
+
+    any_hit[pair, side, time] includes all robot links and simulation substeps.
+    A single contact on either side excludes the entire pair.
+    """
+    if position.ndim != 4 or position.shape[1] != 2 or position.shape[-1] != 3:
+        raise ValueError("Expected (pairs, 2, time, 3) branch trajectories.")
+    if velocity.shape != position.shape or any_hit.shape != position.shape[:-1]:
+        raise ValueError("Velocity and contact masks must match the paired trajectories.")
+    if sigma_p <= 0 or sigma_v <= 0:
+        raise ValueError("Ghost response scales must be positive.")
+    isolated = ~any_hit.bool().any(dim=(1, 2))
+    dp = (position[:, 0] - position[:, 1]) / sigma_p
+    dv = (velocity[:, 0] - velocity[:, 1]) / sigma_v
+    error = (dp.square() + dv.square()).sum(-1).mean(-1)
+    return (error * isolated).sum() / isolated.sum().clamp_min(1)
 
 
 def hoi_object_wm_loss(

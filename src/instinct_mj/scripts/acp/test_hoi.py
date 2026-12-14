@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 from instinct_rl.modules.normalizer import EmpiricalNormalization
@@ -16,19 +18,58 @@ from instinct_mj.rl.acp.hoi_mdp import (
     hoi_object_tracking_rewards,
 )
 from instinct_mj.rl.acp.hoi_planner import HoiAttentionContactPlanner, hoi_planner_loss
+from instinct_mj.rl.acp.hoi_runner import AcpBoxRunner
 from instinct_mj.rl.acp.hoi_warm_start import expand_flat_actor
 from instinct_mj.rl.acp.hoi_world_model import (
     OBJ_STATE_DIM,
+    BoxContactSpheres,
     MultiObjectWorldModel,
+    box_link_features,
     flatten_object_state,
+    hoi_branch_response_loss,
+    hoi_ghost_response_loss,
+    hoi_object_contact_bce,
     hoi_object_wm_loss,
     sample_box_surface_points,
+    scaled_contact_features,
     transform_object_surface_points,
     unflatten_object_state,
 )
 from instinct_mj.rl.acp.planner import AttentionContactPlanner
 from instinct_mj.rl.supermimic.networks import WorldModel
 from instinct_mj.tasks.acp.hoi_scene import box_rewards
+
+
+def test_gate_bce_uses_strongest_link_and_any_contact():
+    logits = torch.full((1, 2, 9), -8.0)
+    logits[..., 4] = 2.0
+    logits.requires_grad_()
+    hit = torch.zeros_like(logits, dtype=torch.bool)
+    hit[:, 1, 7] = True
+    loss = hoi_object_contact_bce(logits, hit)
+    torch.testing.assert_close(loss, torch.nn.functional.softplus(torch.tensor([[2.0, -2.0]])))
+    loss.sum().backward()
+    assert logits.grad[0, 0, 4] > 0 and logits.grad[0, 1, 4] < 0
+    assert logits.grad.count_nonzero() == 2
+
+
+def test_ghost_excludes_entire_pair_and_handles_empty_mask():
+    p = torch.zeros(3, 2, 8, 3)
+    v = torch.zeros_like(p)
+    p[:, 0, 0, 1] = 0.005
+    v[:, 1, 7, 2] = 0.05
+    p.requires_grad_()
+    v.requires_grad_()
+    hit = torch.zeros(3, 2, 8, dtype=torch.bool)
+    hit[1, 0, 7] = hit[2, 1, 0] = True
+    loss = hoi_ghost_response_loss(p, v, hit)
+    torch.testing.assert_close(loss, torch.tensor(2.0 / 8))
+    loss.backward()
+    for x in (p, v):
+        assert x.grad[0].count_nonzero() == 2 and x.grad[1:].count_nonzero() == 0
+    zero = hoi_ghost_response_loss(p, v, torch.ones_like(hit))
+    assert zero.item() == 0
+    assert all(g.count_nonzero() == 0 for g in torch.autograd.grad(zero, (p, v)))
 
 
 def _dummy_robot_state(B: int, num_joints: int = 23):
@@ -49,6 +90,136 @@ def _dummy_obj_state(B: int, K: int):
     v_o = torch.randn(B, K, 3) * 0.1
     w_o = torch.randn(B, K, 3) * 0.1
     return (p_o, R_o, v_o, w_o)
+
+
+def test_box_link_features_motion_and_boundary_gradients():
+    p = torch.tensor([[[1.2, 0., 0.], [0., -0.8, 0.], [0., 0., 0.], [1., 1., 0.]]], requires_grad=True)
+    v = torch.tensor([[[-1., 3., 0.], [2., -1., 0.], [0., 0., 0.], [0., 0., 0.]]], requires_grad=True)
+    center = torch.zeros(1, 1, 3, requires_grad=True)
+    spin = torch.tensor([[[0., 0., 2.]]], requires_grad=True)
+    obj = center, torch.eye(3)[None, None], torch.zeros_like(center), spin
+    f = box_link_features(p, v, obj, torch.ones_like(center))
+    # The rotating surface travels at +2 y on the +x face and +2 x on the -y face.
+    expected = torch.tensor([[.2, 1., 0., 0., 1., 1.], [-.2, 0., -1., 0., -1., 0.]])
+    torch.testing.assert_close(f[0, 0, :2], expected, atol=2e-6, rtol=0)
+    # Contributions from opposite faces can cancel for a shared box; check the +x face alone.
+    dp, dv, dc, dw = torch.autograd.grad(f[0, 0, 0].sum(), (p, v, center, spin), retain_graph=True)
+    torch.testing.assert_close(dp[0, 0], -dc[0, 0])
+    torch.testing.assert_close(dp[0, 0, 0], torch.tensor(1.0))
+    torch.testing.assert_close(dv[0, 0, 0], torch.tensor(-1.0))
+    torch.testing.assert_close(dw[0, 0, 2], torch.tensor(-1.0))
+    for grad in torch.autograd.grad(f.sum(), (p, v, center, spin)):
+        assert torch.isfinite(grad).all()
+    yaw = torch.tensor([[0., -1., 0.], [1., 0., 0.], [0., 0., 1.]])
+    rotated = center, yaw[None, None], obj[2], spin
+    torch.testing.assert_close(box_link_features(p @ yaw.T, v @ yaw.T, rotated, torch.ones_like(center)), f)
+
+
+def test_scaled_contact_features_and_gap_forecast():
+    x = torch.tensor([[.01, 1., 0., 0., .5, .25], [.01, 1., 0., 0., -.5, .25]], requires_grad=True)
+    scaled = scaled_contact_features(x, dt=.02)
+    torch.testing.assert_close(scaled, torch.tensor([[.2, 1., 0., 0., 1., .5, 0.], [.2, 1., 0., 0., -1., .5, .4]]))
+    grad = torch.autograd.grad(scaled[:, -1].sum(), x)[0]
+    torch.testing.assert_close(grad[:, 0], torch.full((2,), 20.))
+    torch.testing.assert_close(grad[:, 4], torch.full((2,), -.4))
+
+
+def test_geometry_transfer_and_independent_bce():
+    kin = SimpleNamespace(num_primary=1, forward=lambda p, R, v, *args: (p[:, None], None, v[:, None], None))
+    opts = dict(scan_dim=0, num_contact=1, xi_dim=0, hidden=(16,), max_objects=2, contact_kinematics=kin)
+    old = MultiObjectWorldModel(**opts)
+    model = MultiObjectWorldModel(**opts, calibrate_contact_geometry=True)
+    with torch.no_grad():
+        old.contact_geometry_net[-1].weight.fill_(.1)
+    model.load_hoi_weights(old.state_dict())
+    assert not model.contact_geometry_net[0].weight[:, -1].count_nonzero()
+    B = 3
+    args = (_dummy_robot_state(B), _dummy_obj_state(B, 2), torch.tensor([[True, False], [True, True], [False, False]]),
+            torch.ones(B, 2, 5), torch.zeros(B, 23), torch.empty(B, 0), torch.empty(B, 0))
+    for m in (old, model):
+        m.set_integrator("semi_implicit", dt=.02, decimation=4)
+    pred = model.step_hoi(*args, return_geometry=True)
+    torch.testing.assert_close(pred[:5], old.step_hoi(*args))
+    torch.testing.assert_close(pred[:5], model.step_hoi(*args))
+    aux = pred[5]
+    assert aux.shape == (B, 1) and aux[2].item() == 0.
+    torch.testing.assert_close(pred[3][:2], aux[:2] - 3.)
+    torch.nn.functional.binary_cross_entropy_with_logits(aux[:2], torch.zeros_like(aux[:2])).backward()
+    assert model.contact_geometry_net[-1].weight.grad.abs().max() > 0
+    assert model.contact_geometry_net[0].weight.grad[:, -1].abs().max() > 0
+    assert all(p.grad is None for p in model.net.parameters())
+
+
+def test_contact_spheres_select_by_surface_gap_and_transport_velocity():
+    spheres = BoxContactSpheres([
+        ([[0., .5, 0.], [0., -.5, 0.]], [.2, .1]),
+        ([[0., 0., 0.]], [.1]),
+    ])
+    p = torch.zeros(1, 2, 3, requires_grad=True)
+    spin = torch.tensor([[[0., 0., 2.], [0., 0., 0.]]], requires_grad=True)
+    rot = torch.eye(3).expand(1, 2, 3, 3)
+    v = torch.zeros_like(p)
+    centers = torch.tensor([[[-2., 0., 0.], [2., -.6, 0.]]])
+    half = torch.tensor([[[1., 1., 1.], [1., .2, .2]]])
+    f = spheres((p, rot, v, spin), (centers, rot, v, v), half)
+    assert f.shape == (1, 2, 2, 6)
+    # Both centers have the same gap to box 0. The larger radius wins.
+    torch.testing.assert_close(f[0, :, 0, 0], torch.tensor([.8, .9]), atol=2e-6, rtol=0)
+    torch.testing.assert_close(f[0, :, 0, 4], torch.ones(2))
+    torch.testing.assert_close(f[0, :, 1, 4], torch.zeros(2))
+    dp, dw = torch.autograd.grad(f[0, 0, 0, 0] + f[0, 0, 0, 4], (p, spin))
+    torch.testing.assert_close(dp[0, 0, 0], torch.tensor(1.))
+    torch.testing.assert_close(dw[0, 0, 2], torch.tensor(.5))
+    assert not dp[0, 1].count_nonzero() and not dw[0, 1].count_nonzero()
+
+
+def test_sphere_checkpoint_requires_matching_geometry():
+    options = dict(scan_dim=0, num_contact=1, xi_dim=0, hidden=(16,), max_objects=1, decoupled_object_dynamics=True)
+    baseline = MultiObjectWorldModel(**options)
+    kin = SimpleNamespace(num_primary=1)
+    options["contact_kinematics"] = kin
+    origin = MultiObjectWorldModel(**options)
+    sphere = MultiObjectWorldModel(**options, contact_spheres=BoxContactSpheres([([[.2, 0., 0.]], [.1])]))
+    sphere.load_hoi_weights(baseline.state_dict())
+    assert not sphere.contact_geometry_net[-1].weight.count_nonzero()
+    sphere.load_hoi_weights(sphere.state_dict())
+    with pytest.raises(RuntimeError):
+        origin.load_hoi_weights(sphere.state_dict())
+    with pytest.raises(RuntimeError):
+        sphere.load_hoi_weights(origin.state_dict())
+
+
+def test_geometry_warm_start_and_per_object_gates():
+    kin = SimpleNamespace(num_primary=1, forward=lambda p, R, v, *args: (p[:, None], None, v[:, None], None))
+    options = dict(scan_dim=0, num_contact=1, xi_dim=0, hidden=(16,), max_objects=4, decoupled_object_dynamics=True)
+    old = MultiObjectWorldModel(**options)
+    net = MultiObjectWorldModel(**options, contact_kinematics=kin)
+    net.set_integrator("semi_implicit", dt=.02, decimation=4)
+    with torch.no_grad():
+        old.net[-1].bias[old.wm_out:old.wm_out + 24:6] = 1.
+        old.net[-1].bias[-1] = 0.
+        net.contact_geometry_net[-1].weight.fill_(1.)
+    net.load_hoi_weights(old.state_dict())
+    assert not net.contact_geometry_net[-1].weight.count_nonzero()
+    assert not net.contact_geometry_net[-1].bias.count_nonzero()
+    broken = dict(net.state_dict())
+    del broken["contact_geometry_net.0.weight"]
+    with pytest.raises(RuntimeError):
+        net.load_hoi_weights(broken)
+    # Make the correction equal to SDF so that each valid box must get its own gate.
+    net.contact_geometry_net = torch.nn.Linear(6, 1, bias=False)
+    with torch.no_grad():
+        net.contact_geometry_net.weight.copy_(torch.tensor([[1., 0., 0., 0., 0., 0.]]))
+    state = _dummy_robot_state(1)
+    centers = state[0][:, None] + torch.tensor([[[1., 0., 0.], [2., 0., 0.], [5., 0., 0.], [8., 0., 0.]]])
+    zeros = torch.zeros_like(centers)
+    boxes = centers, torch.eye(3).expand(1, 4, 3, 3), zeros, zeros
+    valid = torch.tensor([[True, True, False, False]])
+    _, obj, _, contact, _ = net.step_hoi(
+        state, boxes, valid, torch.ones(1, 4, 5), torch.zeros(1, 23), torch.empty(1, 0), torch.empty(1, 0)
+    )
+    torch.testing.assert_close(contact, torch.ones(1, 1))
+    torch.testing.assert_close(obj[2][0, :, 0], torch.tensor([.5, .7310586, 0., 0.]))
 
 
 def test_box_goal_shaping_and_braking_gradients():
@@ -152,6 +323,42 @@ def test_object_velocity_gate_keeps_sliding_deceleration_and_contact_gradient():
         assert next_box[2][0, 0, 0] < -0.099
     ungated = MultiObjectWorldModel(0, 9, 0, max_objects=1, hidden=(16, 16))
     ungated.load_state_dict(model.state_dict(), strict=True)
+
+
+def test_branch_response_loss_cancels_shared_error_and_scores_all_steps():
+    target = torch.zeros(2, 2, 8, 3)
+    target[:, 0, :, 0] = 0.1
+    pos = target + 0.5
+    vel = target - 0.3
+    pos[:, 0, 1, 1] += 0.02
+    vel[:, 1, 2, 2] -= 0.2
+    loss = hoi_branch_response_loss(pos.requires_grad_(), vel.requires_grad_(), target, target)
+    torch.testing.assert_close(loss, torch.tensor(2 / 8))
+    loss.backward()
+    for x in (pos, vel):
+        assert x.grad.abs().max() > 0
+        torch.testing.assert_close(x.grad[:, 0], -x.grad[:, 1])
+    with pytest.raises(ValueError):
+        hoi_branch_response_loss(pos[:, :1], vel, target, target)
+
+
+def test_load_decoupled_checkpoint_preserves_object_heads(tmp_path):
+    def make(split):
+        return MultiObjectWorldModel(0, 9, 0, max_objects=1, hidden=(16, 16), decoupled_object_dynamics=split)
+
+    model = make(True)
+    with torch.no_grad():
+        model.obj_free_net[-1].bias.fill_(0.125)
+        model.net[-1].weight[model.wm_out].fill_(0.5)
+        model.in_norm.mean[-1] = 0.9
+    path = tmp_path / "split.pt"
+    torch.save(model.state_dict(), path)
+    runner = SimpleNamespace(wm=make(True), device="cpu")
+    AcpBoxRunner.warm_start_world_model(runner, path)
+    torch.testing.assert_close(runner.wm.state_dict(), model.state_dict())
+    runner.wm = make(False)
+    with pytest.raises(ValueError, match="decoupled_object_dynamics"):
+        AcpBoxRunner.warm_start_world_model(runner, path)
 
 
 def test_decoupled_slide_and_action_gradient():

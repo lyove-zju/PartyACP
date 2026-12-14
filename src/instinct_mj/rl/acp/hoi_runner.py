@@ -10,7 +10,7 @@ from instinct_mj.rl.supermimic.mdp import unflatten_state
 from instinct_mj.tasks.acp.hoi_scene import BOX_OBSERVATION_DIM, BOX_REWARD_NAMES, box_goal_position, box_observation, box_rewards
 from .hoi_collect import AcpBoxCollector
 from .hoi_warm_start import expand_flat_actor
-from .hoi_world_model import MultiObjectWorldModel, hoi_object_wm_loss, object_invariant_features, unflatten_object_state
+from .hoi_world_model import BoxContactSpheres, MultiObjectWorldModel, hoi_object_wm_loss, object_invariant_features, unflatten_object_state
 from .mdp import NUM_J
 from .motion import NUM_CONTACT
 from .runner import ACPRunner, POLICY_OBS_DIM
@@ -63,17 +63,28 @@ class AcpBoxRunner(AcpBoxCollector):
                   f"max action difference {self.static_actor_action_error:.3g}", flush=True)
 
     def make_world_model(self, context_dim):
+        spheres = BoxContactSpheres.simplified_g1() if self.cfg.get("object_contact_spheres", False) else None
+        calibrate = self.cfg.get("calibrate_contact_geometry", False)
         return MultiObjectWorldModel(
             context_dim, NUM_CONTACT, self.mdp.xi_dim, max_objects=1,
             num_joints=NUM_J, object_velocity_gate=self.cfg["object_velocity_gate"],
             decoupled_object_dynamics=self.cfg.get("decoupled_object_dynamics", False),
+            contact_kinematics=self.kin if spheres is not None or calibrate or self.cfg.get("object_contact_geometry", False) else None,
+            contact_spheres=spheres,
+            calibrate_contact_geometry=calibrate,
         ).to(self.device)
 
     def warm_start_world_model(self, checkpoint):
         path = Path(checkpoint).expanduser()
         state = torch.load(path, map_location=self.device, weights_only=True)
+        if "obj_free_net.0.weight" in state:
+            if not self.wm.decoupled_object_dynamics:
+                raise ValueError("Enable decoupled_object_dynamics to load a decoupled HOI world model.")
+            self.wm.load_hoi_weights(state)
+            print(f"[hoi] Loaded decoupled world model from {path}", flush=True)
+            return
         if "wm" not in state:
-            raise ValueError("Provide an ACP training sidecar (acp_state_*.pt) for the static world model.")
+            raise ValueError("Provide a static ACP sidecar or a raw decoupled HOI world-model state dict.")
         expected_inputs = self.wm.in_dim - self.wm.obj_in_dim
         if state["wm"]["in_norm.mean"].numel() != expected_inputs:
             raise ValueError(f"The static model must have {expected_inputs} inputs with the matching ACP context.")
@@ -107,12 +118,18 @@ class AcpBoxRunner(AcpBoxCollector):
         state = unflatten_state(window["s"][:, 0])
         obj = unflatten_object_state(window["obj_s"][:, 0])
         robot_steps, box_steps, terrain_contacts, box_contacts = [], [], [], []
+        geometry_contacts = []
+        supervise_geometry = self.wm.calibrate_contact_geometry
         for i in range(c["wm_window"]):
             action, prev = window["a"][:, i], window["a_prev"][:, i]
             context = self.wm_context(state, action, prev, xi)
-            state, obj, terrain, contact, _ = self.wm.step_hoi(
+            prediction = self.wm.step_hoi(
                 state, obj, window["obj_valid"][:, i], window["obj_props"][:, i], self.mdp.pad(action), xi, context,
+                return_geometry=supervise_geometry,
             )
+            state, obj, terrain, contact, _ = prediction[:5]
+            if supervise_geometry:
+                geometry_contacts.append(prediction[5])
             robot_steps.append(state)
             box_steps.append(obj)
             terrain_contacts.append(terrain)
@@ -128,11 +145,19 @@ class AcpBoxRunner(AcpBoxCollector):
         contact_valid = valid.any(-1)
         box_bce = (contact_bce.mean(-1) * contact_valid).sum() / contact_valid.sum().clamp_min(1)
         loss = robot_loss + c["obj_wm_loss_weight"] * box_loss + c["obj_contact_loss_weight"] * box_bce
+        if supervise_geometry:
+            aux = F.binary_cross_entropy_with_logits(
+                torch.stack(geometry_contacts, 1), window["contact_obj"], reduction="none"
+            )
+            geo_bce = (aux.mean(-1) * contact_valid).sum() / contact_valid.sum().clamp_min(1)
+            loss = loss + c.get("geometry_bce_weight", 0.25) * geo_bce
         self.opt_wm.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(self.wm_params, 1.0, error_if_nonfinite=True)
         self.opt_wm.step()
         self.last_object_losses = {"box_loss": box_loss.detach(), "box_bce": box_bce.detach()}
+        if supervise_geometry:
+            self.last_object_losses["geometry_bce"] = geo_bce.detach()
         if self.writer is not None:
             for name, value in self.last_object_losses.items():
                 self.writer.add_scalar(f"hoi/{name}", value, self.it)
