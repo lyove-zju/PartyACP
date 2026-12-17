@@ -19,6 +19,7 @@ from instinct_mj.rl.acp.hoi_mdp import (
 )
 from instinct_mj.rl.acp.hoi_planner import HoiAttentionContactPlanner, hoi_planner_loss
 from instinct_mj.rl.acp.hoi_runner import AcpBoxRunner
+from instinct_mj.rl.acp.hoi_stage2 import BoxSurface, HoiEpisodeRecorder, HoiPlannerTrainer, merge_contacts
 from instinct_mj.rl.acp.hoi_warm_start import expand_flat_actor
 from instinct_mj.rl.acp.hoi_world_model import (
     OBJ_STATE_DIM,
@@ -36,11 +37,118 @@ from instinct_mj.rl.acp.hoi_world_model import (
     unflatten_object_state,
 )
 from instinct_mj.rl.acp.planner import AttentionContactPlanner
+from instinct_mj.rl.acp.rays import ScanFloorRunningNorm
+from instinct_mj.rl.supermimic.mdp import flatten_state
 from instinct_mj.rl.supermimic.networks import WorldModel
 from instinct_mj.tasks.acp.hoi_scene import box_rewards
 
 
+def test_stage2_static_and_dual_checkpoint(tmp_path):
+    runner = AcpBoxRunner.__new__(AcpBoxRunner)
+    static = AttentionContactPlanner()
+    path = tmp_path / "planner.pt"
+    torch.save(static.state_dict(), path)
+    planner = runner.make_planner("cpu", path)
+    assert isinstance(planner, HoiAttentionContactPlanner)
+    for key, value in static.state_dict().items():
+        torch.testing.assert_close(planner.state_dict()[key], value)
+    torch.save({"planner_state_dict": planner.state_dict()}, path)
+    restored = runner.make_planner("cpu", path)
+    torch.testing.assert_close(restored.state_dict(), planner.state_dict())
+
+
+@pytest.mark.parametrize("depth", [True, False])
+def test_stage2_box_target_injection(depth):
+    # Isolate coordinate routing from the trained occupancy threshold. Exercise
+    # every box token, with the other eight links unoccupied, on both layouts.
+    runner = AcpBoxRunner.__new__(AcpBoxRunner)
+    runner.planner = HoiAttentionContactPlanner()
+    runner.surface = BoxSurface(torch.full((3,), .16), 6)
+    offset = 375 if depth else 438
+    runner.targets_slice = slice(offset, offset + 27)
+    runner.goal_slice = slice(offset + 27, offset + 30)
+    obs = torch.randn(36, 5205 if depth else 492)
+    terrain = torch.zeros(36, 187, 3)
+    pelvis = torch.zeros(36, 3)
+    center = torch.tensor([0., -.65, .16]).expand(36, 1, 3)
+    state = (center, torch.eye(3).expand(36, 1, 3, 3), torch.zeros_like(center), torch.zeros_like(center))
+    pose = (pelvis, torch.zeros(36))
+    valid = torch.ones(36, 1, dtype=torch.bool)
+    alpha = torch.zeros(36, 9, 223)
+    alpha[torch.arange(36), 0, 187 + torch.arange(36)] = 1
+    occ = torch.full((36, 9), -10.)
+    occ[:, 0] = 10.
+    runner.planner.forward_hoi = lambda *args: dict(alpha=alpha, occ_logit=occ)
+    runner.real_planner_targets = lambda x, p: runner._decode_hoi(x[:, :375], x[:, runner.goal_slice], p, pose, state, valid)
+    ref, _ = runner.plan_contacts(obs, terrain, 0.)
+    result, _ = runner.plan_contacts(obs, terrain, 1.)
+    expected = obs.clone()
+    expected[:, runner.targets_slice] = 0
+    expected[:, offset:offset+3] = center[:, 0] + runner.surface.points
+    torch.testing.assert_close(ref, obs)
+    torch.testing.assert_close(result, expected)
+
+
+def test_stage2_merge_uses_simultaneous_force_position_and_source():
+    terrain = torch.zeros(2, 4, 3)
+    terrain[..., 2] = torch.tensor([2., 3., 1., 4.])
+    box = torch.zeros_like(terrain)
+    box[..., 0] = torch.tensor([3., 2., 1., 5.])
+    found = torch.ones(2, 4, dtype=torch.bool)
+    (force, source), pos = merge_contacts(
+        (terrain, torch.ones_like(terrain), found),
+        (box, torch.full_like(box, 2.), found & torch.tensor([True, True, True, False])),
+        torch.tensor([False, True]), 1.,
+    )
+    assert source[0].tolist() == [True, False, False, False]
+    assert pos[0, :, 0].tolist() == [2., 1., 0., 1.]
+    assert force[0].norm(dim=-1).tolist() == [3., 3., 0., 4.]
+    assert not (force[1].any() or pos[1].any() or source[1].any())
+
+
+def test_stage2_onset_changes_surface_without_unloading():
+    forces = torch.ones(13, 1, 3)
+    obj = torch.zeros(13, 1, dtype=torch.bool)
+    obj[1] = True
+    points = torch.zeros_like(forces)
+    points[1, 0, 1] = -.65  # box outside terrain footprint
+    points[2, 0, 0] = .2
+    targets, valid, source = label_episode_hoi(forces, points, torch.zeros(13, 3), torch.zeros(13), on_object=obj)
+    assert valid[:, 0].nonzero().flatten().tolist() == [0, 1]
+    assert source[:, 0].nonzero().flatten().tolist() == [0]
+    torch.testing.assert_close(targets[:2], points[1:3])
+
+
+def test_stage2_recorder_keeps_pre_action_surface_and_resets_only_done_envs():
+    recorder = HoiEpisodeRecorder(2, 12, "cpu")
+    replay = HoiHindsightReplay(5, 36, track_source=True)
+    surface = BoxSurface(torch.tensor([.16, .16, .16]), 6)
+    yaw = torch.full((2,), torch.pi / 2)
+    pelvis = torch.zeros(2, 3)
+    center = torch.tensor([0., .4, 0.]).expand(2, 1, 3)
+    rot = torch.eye(3).expand(2, 1, 3, 3)
+    state = (center, rot, torch.zeros_like(center), torch.zeros_like(center))
+    feat, pos, mask = surface((pelvis, yaw), state, torch.ones(2, 1, dtype=torch.bool))
+    torch.testing.assert_close(pos.mean(1), torch.tensor([[.4, 0., 0.]]).expand(2, 3))
+    for i in range(3):
+        recorder.step(proprio=torch.zeros(2, 375), goal=torch.zeros(2, 3), points=torch.zeros(2, 187, 3),
+                      obj_points_feat=feat, obj_points_pos=pos, obj_points_valid=mask, force=torch.full((2, 9, 3), float(i)),
+                      on_object=torch.ones(2, 9, dtype=torch.bool), contact=center.expand(2, 9, 3),
+                      pelvis=pelvis, yaw=yaw, phase=torch.tensor([.5, i / 2]))
+    options = dict(success_only=True, threshold=1., object_min_segment=1)
+    assert recorder.finish(torch.tensor([0]), replay, **options) == (0, 0)
+    assert recorder.count.tolist() == [0, 3]
+    assert recorder.finish(torch.tensor([1]), replay, **options) == (1, 3)
+    assert replay.data["target_object"].sum() == 9
+    torch.testing.assert_close(replay.data["target_pos"][0], torch.tensor([.4, 0., 0.]).expand(9, 3))
+    trainer = HoiPlannerTrainer(planner=HoiAttentionContactPlanner(), min_entries=1, updates_per_iter=1,
+                                batch_size=6, sub_batches=2)
+    assert trainer.update(replay)["occupancy"] > 0
+    assert trainer.planner.obj_point_encoder[0].weight.grad.norm() > 0
+
+
 def test_gate_bce_uses_strongest_link_and_any_contact():
+    assert ACPHoiRunnerCfg().object_gate_bce_weight == 0.5
     logits = torch.full((1, 2, 9), -8.0)
     logits[..., 4] = 2.0
     logits.requires_grad_()
@@ -237,10 +345,58 @@ def test_box_goal_shaping_and_braking_gradients():
         torch.testing.assert_close(soft[name], hard[name], rtol=0, atol=0)
         assert soft[name][0] == 1 and soft[name][-1] == 0
     torch.testing.assert_close(soft["place_obj_at_goal"][2], torch.exp(torch.tensor(-1.)))
-    torch.testing.assert_close(soft["stop_obj_at_goal"][1], torch.exp(torch.tensor(-1.16)))
+    torch.testing.assert_close(soft["stop_obj_at_goal"][1], torch.exp(torch.tensor(-0.16 - (0.15 / 0.45)**2)))
     dp, dv = torch.autograd.grad((soft["place_obj_at_goal"] + soft["stop_obj_at_goal"]).sum(), (position, velocity))
     assert torch.isfinite(dp).all() and torch.isfinite(dv).all()
     assert dp[3, 0, 0] < 0 and dv[1, 0, 0] > 0
+    assert dv[2, 0, 0] > 0.1  # the wider training scale still brakes at 0.7 m/s
+
+
+def test_visual_hoi_migration_preserves_dynamics_and_predicts_latent():
+    def make(z):
+        net = MultiObjectWorldModel(2, 9, 3, z_dim=z, max_objects=1, hidden=(32, 32), decoupled_object_dynamics=True)
+        net.set_integrator("semi_implicit", dt=.02, decimation=4)
+        return net
+
+    old, visual = make(0), make(8)
+    with torch.no_grad():
+        old.net[-1].weight.normal_(std=.01)
+    visual.load_hoi_weights(old.state_dict())
+    inputs = (_dummy_robot_state(4), _dummy_obj_state(4, 1), torch.ones(4, 1, dtype=torch.bool),
+              torch.ones(4, 1, 5), torch.randn(4, 23), torch.randn(4, 3), torch.randn(4, 2))
+    z = torch.randn(4, 8)
+    out = visual.step_hoi(*inputs, z=z)
+    torch.testing.assert_close(out[:4], old.step_hoi(*inputs)[:4])
+    torch.testing.assert_close(out[4], z)
+    out[4].square().mean().backward()
+    assert visual.net[-1].weight.grad[-8:].norm() > 0
+    assert visual.net[-1].weight.grad[:-8].count_nonzero() == 0
+    visual.load_hoi_weights(visual.state_dict())
+    with pytest.raises(RuntimeError):
+        make(4).load_hoi_weights(visual.state_dict())
+
+
+def test_visual_box_wm_trains_encoder_and_latent_with_partial_windows():
+    runner = object.__new__(AcpBoxRunner)
+    runner.encode_depth = lambda depth, amp: runner.depth_enc(depth.flatten(1))
+    runner.depth_enc = torch.nn.Linear(6, 4)
+    runner.latent_dec = torch.nn.Sequential(torch.nn.Linear(4, 6), torch.nn.Unflatten(1, (1, 2, 3)))
+    runner.wm = MultiObjectWorldModel(0, 9, 0, z_dim=4, max_objects=1, hidden=(16, 16))
+    starts = torch.randn(5, 1, 2, 3)
+    future = torch.randn(2, 3, 1, 2, 3)
+    mask = torch.ones(5, 3)
+    mask[1, -1] = 0
+    z0, target = runner._depth_targets(starts, future, mask, update_stats=False)
+    assert z0.shape == (5, 4) and target.shape == (2, 3, 4)
+    assert not z0.requires_grad and not target.requires_grad
+    assert not runner.wm.z_mean.any()
+    prediction = torch.randn(5, 3, 4, requires_grad=True)
+    latent, last, recon = runner._depth_losses(prediction, target, mask, starts, starts)
+    (latent + recon).backward()
+    assert last.isfinite() and prediction.grad[0].norm() > 0
+    assert prediction.grad[1, -1].count_nonzero() == prediction.grad[2:].count_nonzero() == 0
+    assert runner.depth_enc.weight.grad.norm() > 0
+    assert runner.latent_dec[0].weight.grad.norm() > 0
 
 
 def test_flatten_unflatten_object_state():
@@ -361,6 +517,64 @@ def test_load_decoupled_checkpoint_preserves_object_heads(tmp_path):
         AcpBoxRunner.warm_start_world_model(runner, path)
 
 
+def test_offline_checkpoint_keeps_online_scan_floor_and_requires_statistics(tmp_path):
+    wm = MultiObjectWorldModel(4, 9, 2, max_objects=1, hidden=(16, 16), decoupled_object_dynamics=True)
+    state = wm.state_dict()
+    state["in_norm.mean"].fill_(0.125)
+    state["in_norm.var"][81:83] = 0.25
+    state["in_norm.var"][83:87] = 0.0001
+    raw = torch.randn(12, wm.in_dim)
+    expected = wm.net[0](wm.in_norm(raw)).detach()
+    path = tmp_path / "split.pt"
+    torch.save(state, path)
+    wm.in_norm = ScanFloorRunningNorm(wm.in_dim, slice(83, 87), scan_floor=0.07)
+    wm.in_norm.set_passthrough(slice(81, 83))
+    floor = wm.in_norm.floor.clone()
+    runner = SimpleNamespace(wm=wm, device="cpu")
+    AcpBoxRunner.warm_start_world_model(runner, path)
+    torch.testing.assert_close(wm.in_norm.floor, floor)
+    torch.testing.assert_close(wm.net[0](wm.in_norm(raw)), expected)
+    # A raw online checkpoint already contains the compensated first layer.
+    torch.save(wm.state_dict(), path)
+    AcpBoxRunner.warm_start_world_model(runner, path)
+    torch.testing.assert_close(wm.net[0](wm.in_norm(raw)), expected)
+    del state["in_norm.var"]
+    torch.save(state, path)
+    with pytest.raises(RuntimeError, match="in_norm.var"):
+        AcpBoxRunner.warm_start_world_model(runner, path)
+
+
+def test_frozen_replay_reports_losses_without_updating_weights():
+    runner = object.__new__(AcpBoxRunner)
+    runner.cfg = dict(freeze_hoi_wm=True, wm_batch=2, wm_window=1, obj_wm_loss_weight=1., obj_contact_loss_weight=.5)
+    runner.wm = MultiObjectWorldModel(0, 9, 0, max_objects=1, hidden=(16, 16), decoupled_object_dynamics=True)
+    runner.wm.set_integrator("semi_implicit", dt=0.02, decimation=4)
+    runner.wm_params = list(runner.wm.parameters())
+    runner.opt_wm = torch.optim.SGD(runner.wm_params, lr=0.1)
+    runner.writer = None
+    runner.mdp = SimpleNamespace(normalize_xi=lambda x: x, pad=lambda a: a)
+    runner.xi_of = lambda env, dyn: dyn
+    runner.wm_context = lambda state, action, prev, xi: xi
+    runner.wm_err = lambda *args: (torch.tensor(0.), (torch.tensor(0.), torch.tensor(0.)))
+    robot = flatten_state(_dummy_robot_state(2))[:, None]
+    box = flatten_object_state(_dummy_obj_state(2, 1))[:, None]
+    action = torch.zeros(2, 1, 23)
+    hit = torch.ones(2, 1, 9)
+    window = dict(s=robot, s1=robot, obj_s=box, obj_s1=box, a=action, a_prev=action,
+                  env=torch.arange(2), xi_dyn=torch.empty(2, 1, 0), obj_props=torch.ones(2, 1, 1, 5),
+                  obj_valid=torch.ones(2, 1, 1, dtype=torch.bool), mask=torch.ones(2, 1),
+                  contact=hit, contact_obj=hit)
+    runner.buffer = SimpleNamespace(sample_complete_windows=lambda *args: window)
+    before = runner.wm.net[-1].bias.detach().clone()
+    loss = runner.wm_update()["wm"]
+    assert loss.isfinite() and runner.last_object_losses["gate_bce"] > 0
+    assert all(p.grad is None for p in runner.wm_params)
+    assert torch.equal(before, runner.wm.net[-1].bias)
+    runner.cfg["freeze_hoi_wm"] = False
+    torch.testing.assert_close(runner.wm_update()["wm"], loss)
+    assert not torch.equal(before, runner.wm.net[-1].bias)
+
+
 def test_decoupled_slide_and_action_gradient():
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(71)
@@ -472,6 +686,14 @@ def test_static_actor_warm_start_preserves_actions_and_normalizer():
     assert new_norm.count == old_norm.count
     torch.testing.assert_close(new.std, old.std)
     torch.testing.assert_close(new.critic.weight, critic_before)
+
+    # The image normalizer spans raw pixels, while the actor sees a smaller encoded latent.
+    depth, pixels = actor_critic(6), EmpiricalNormalization(12)
+    columns = torch.tensor([0, 1, 3])
+    expand_flat_actor(depth, pixels, checkpoint, 4, torch.randn(16, 12), shared_columns=columns)
+    torch.testing.assert_close(depth.actor[0].weight[:, :3], old.actor[0].weight[:, columns])
+    torch.testing.assert_close(pixels.mean[:3], old_norm.mean[columns])
+    assert depth.actor[0].weight[:, 3:].count_nonzero() == 0
 
 
 def test_hoi_planner_dual_stream_and_loss():

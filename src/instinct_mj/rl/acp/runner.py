@@ -15,7 +15,7 @@ lambda-return targets clamped at the analytic v_max, one normalized soft-termina
 that stays on the last frame of its clip in the imagination.
 
 Stage 2 hooks (``contact_source``): per env and imagined step the contact targets of the observation are the frozen planner's with
-probability ``eta_obs`` (paper Eq. 3); the reward weights follow ``eta_rew``. ``planner_update`` (hindsight training) is a stub.
+probability ``eta_obs`` (paper Eq. 3); the reward weights follow ``eta_rew``. ``planner_update`` trains on hindsight replay.
 
 The runner replaces ``OnPolicyRunner`` as the task's ``runner_entry_point`` (same public API as ``SuperMimicRunner``).
 """
@@ -260,9 +260,7 @@ class ACPRunner:
         self.pol_norm = self.normalizers["policy"]
         self.planner = None  # the contact planner of Stage 2 (inference, collection, imagination and the trainer share this module)
         if c["contact_source"] != "reference" or c["train_planner"]:
-            self.planner = AttentionContactPlanner().to(device).eval()
-            if c["planner_checkpoint"]:
-                self.planner.load_state_dict(torch.load(c["planner_checkpoint"], map_location=device, weights_only=True))
+            self.planner = self.make_planner(device, c["planner_checkpoint"]).eval()
         if self.has_tracker_scan and not self.has_depth:
             assert self.policy_obs_dim == POLICY_OBS_DIM + self.auxiliary_obs_dim
         assert env.num_actions == ACT_DIM
@@ -303,7 +301,7 @@ class ACPRunner:
             raise ValueError(f"term_source must be 'analytic', 'learned' or 'union', got {c['term_source']!r}")
         self.unwrapped.cfg.auto_reset = False
         if self.planner is not None:  # training / imagination: the compiled (fused) planner attention, same math as nn.MultiheadAttention
-            self.planner.compile_forward()
+            self.prepare_planner()
         if c.get("skip_env_critic_obs", True):  # the env's "critic" group is never read in training (the critic features are analytic), ~20 % of a collection step
             env.skip_observation_group("critic")
             ctx = self.unwrapped.scene.sensor_context
@@ -394,22 +392,11 @@ class ACPRunner:
         # planner (Stage 2): one module for the trainer, the real collection and the (no-grad) imagination
         self.planner_trainer = self.recorder = self.replay = None
         if c["train_planner"]:
-            self.planner_trainer = PlannerTrainer(
+            self.planner_trainer = self.planner_trainer_cls(
                 device, lr=c["planner_lr"], planner=self.planner, updates_per_iter=c["planner_updates_per_iter"],
                 batch_size=c["planner_batch"], sub_batches=c["planner_sub_batches"], min_entries=c["planner_min_entries"],
             )  # fmt: skip
-            self.recorder = EpisodeRecorder(self.N, device)
-            points_sensor = self.unwrapped.scene["acp_contact_points"]
-            self.contact_point_ids = [points_sensor.primary_names.index(name) for name in CONTACT_LINKS]
-            self.last_contact_pos = torch.zeros(self.N, NUM_CONTACT, 3, device=device)
-            groups = [e.get("group", "") for e in next(iter(self.unwrapped.scene["motion_reference"].motion_buffers.values())).yaml_data["motion_files"]]
-            self.clip_group = torch.tensor([sorted(set(groups)).index(g) for g in groups], device=device)  # terrain type of a clip (no groups: one type)
-            self.replay = self.make_replay()
-            assert self.replay.ref_tile_capacity == c["planner_ref_tile_capacity"], "make_replay must pass planner_ref_tile_capacity"
-            ref_tiles_max = len(self.clip_group)  # one reference tile per clip
-            sample_bytes = sum(math.prod(shape) * (1 if k == "target_flag" else 4) for k, shape in HindsightReplay.shapes.items())
-            print(f"[planner replay] reference partition: <= {ref_tiles_max} (type, tile) rings x {self.replay.ref_tile_capacity} samples x {sample_bytes} B = "
-                  f"{ref_tiles_max * self.replay.ref_tile_capacity * sample_bytes / 2**30:.2f} GiB (plain ring: {self.replay.ref_capacity} samples, allocated on first use)", flush=True)
+            self.setup_planner_replay()
         elif self.planner is not None:
             for p_ in self.planner.parameters():
                 p_.requires_grad_(False)
@@ -504,7 +491,7 @@ class ACPRunner:
     def start_imagination_aux(self, start: dict):
         return None
 
-    def imagine_aux_step(self, state, fk, action, previous_action, xi_n, aux):
+    def imagine_aux_step(self, state, fk, action, previous_action, xi_n, aux, z=None):
         raise NotImplementedError
 
     def imagination_aux_obs(self, state, aux):
@@ -567,6 +554,35 @@ class ACPRunner:
         return torch.arange(min(limit, w["mask"].shape[0]), device=self.device)
 
     # ------------------------------------------------------------------------------------------------
+    planner_trainer_cls = PlannerTrainer
+
+    def make_planner(self, device, checkpoint):
+        planner = AttentionContactPlanner().to(device)
+        if checkpoint:
+            planner.load_state_dict(torch.load(checkpoint, map_location=device, weights_only=True))
+        return planner
+
+    def prepare_planner(self):
+        self.planner.compile_forward()
+
+    def setup_planner_replay(self):
+        c, device = self.cfg, self.device
+        self.recorder = EpisodeRecorder(self.N, device)
+        points_sensor = self.unwrapped.scene["acp_contact_points"]
+        self.contact_point_ids = [points_sensor.primary_names.index(name) for name in CONTACT_LINKS]
+        self.last_contact_pos = torch.zeros(self.N, NUM_CONTACT, 3, device=device)
+        groups = [e.get("group", "") for e in next(iter(self.unwrapped.scene["motion_reference"].motion_buffers.values())).yaml_data["motion_files"]]
+        self.clip_group = torch.tensor([sorted(set(groups)).index(g) for g in groups], device=device)  # terrain type of a clip (no groups: one type)
+        self.replay = self.make_replay()
+        assert self.replay.ref_tile_capacity == c["planner_ref_tile_capacity"], "make_replay must pass planner_ref_tile_capacity"
+        ref_tiles_max = len(self.clip_group)  # one reference tile per clip
+        sample_bytes = sum(math.prod(shape) * (1 if k == "target_flag" else 4) for k, shape in HindsightReplay.shapes.items())
+        print(f"[planner replay] reference partition: <= {ref_tiles_max} (type, tile) rings x {self.replay.ref_tile_capacity} samples x {sample_bytes} B = "
+              f"{ref_tiles_max * self.replay.ref_tile_capacity * sample_bytes / 2**30:.2f} GiB (plain ring: {self.replay.ref_capacity} samples, allocated on first use)", flush=True)
+
+    def real_planner_targets(self, obs, points):
+        return AttentionContactPlanner.decode(self.planner(obs[:, :PLANNER_PROPRIO], obs[:, self.goal_slice], points), points)
+
     def eta(self) -> tuple[float, float]:
         """(eta_obs, eta_rew) at the current iteration (paper Eq. 3; 0 / 0 for "reference", 1 / 1 for "planner")."""
         c = self.cfg
@@ -582,7 +598,7 @@ class ACPRunner:
         planner (occupancy > 0.5, k = 1), computed from the planner inputs of the same observation (the first 375 entries, the goal, the
         env's planner points). Returns the observation and the (N,) mask of the envs that got the planner command."""
         points = planner_obs.view(-1, SCAN_DIM, 3)
-        tgt, valid = AttentionContactPlanner.decode(self.planner(obs[:, :PLANNER_PROPRIO], obs[:, self.goal_slice], points), points)
+        tgt, valid = self.real_planner_targets(obs, points)
         mixed, use = mix_contacts(obs[:, self.targets_slice], tgt.flatten(1), eta_obs)
         obs = obs.clone()
         obs[:, self.targets_slice] = mixed
@@ -925,7 +941,7 @@ class ACPRunner:
                 print(f"[sync_env_reward] term {n}: env weight 0 but weight {w_new} at eta_rew={eta}: cannot be recovered from the env reward (missing in r_sim)", flush=True)
         if eta > 0:
             points = planner_obs1.view(-1, SCAN_DIM, 3)
-            tgt, valid = AttentionContactPlanner.decode(self.planner(obs1[:, :PLANNER_PROPRIO], obs1[:, self.goal_slice], points), points)
+            tgt, valid = self.real_planner_targets(obs1, points)
             sensor = self.unwrapped.scene["height_scanner"]
             tgt_w = targets_to_world(sensor.estimated_pos_w.clone(), yaw_of_quat(sensor.estimated_quat_w), tgt)
             bp, bR = self.kin.forward(*S1)[:2]
@@ -982,24 +998,38 @@ class ACPRunner:
             contact_force_z=force_z, body_pos_w=contact_pos, pelvis_pos_w=est_pos, pelvis_yaw=est_yaw, **self.recorder_fields(progress, ctx),
         )  # fmt: skip
 
+    @torch.no_grad()
+    def _depth_targets(self, depth0, depth1, mask, *, update_stats=True):
+        """Encode the whole start batch but only the selected windows' future images."""
+        batch, steps = depth1.shape[:2]
+        z0 = self.encode_depth(depth0, amp=True)
+        target = self.encode_depth(depth1.flatten(0, 1), amp=True).view(batch, steps, -1)
+        if update_stats and batch * steps > 1:
+            prev = torch.cat((z0[:batch].unsqueeze(1), target[:, :-1]), 1)
+            self.wm.update_z_stats(target, target - prev, mask[:batch])
+        return z0, target
+
+    def _depth_losses(self, predicted, target, mask, recon_in, recon_target):
+        """WM learns latent increments, the policy encoder learns from reconstruction."""
+        batch = target.shape[0]
+        valid = mask[:batch]
+        scale = target.var((0, 1), unbiased=target.shape[0] * target.shape[1] > 1).mean().clamp(min=1e-6)
+        error = (predicted[:batch] - target).square().mean(-1) / scale
+        latent = (error * valid).sum() / valid.sum().clamp(min=1.0)
+        last = (error[:, -1] * valid[:, -1]).sum() / valid[:, -1].sum().clamp(min=1.0)
+        recon = (self.latent_dec(self.encode_depth(recon_in, amp=True)) - recon_target).abs().mean()
+        return latent, last.detach(), recon
+
     def _wm_step_body(self, x: dict, *, rollout_fn, err_fn, graph: bool) -> dict:
         """One world-model gradient step (shared by eager and CUDA-graph updates), with optional visual-latent dynamics
         and depth-stack reconstruction when ``has_depth``."""
         c = self.cfg
         if self.has_depth:
             depth0, depth1, recon_in, recon_tgt = x["depth0"], x["depth1"], x["recon_in"], x["recon_tgt"]
-            Bz, k = depth1.shape[:2]
-            with torch.no_grad():
-                z0 = self.encode_depth(depth0, amp=True)
-                z_tgt = self.encode_depth(depth1.flatten(0, 1), amp=True).view(Bz, k, -1)
-                self.wm.update_z_stats(z_tgt, z_tgt - torch.cat((z0[:Bz].unsqueeze(1), z_tgt[:, :-1]), 1), x["mask"][:Bz])
+            z0, z_tgt = self._depth_targets(depth0, depth1, x["mask"])
             S_hat, logits, Z_hat = rollout_fn(x["s"], x["a"], x["a_prev"], x["xi_n"], None, None, z0)
             loss, (e_last, bce) = err_fn(S_hat, logits, x["s1"], x["contact"], x["mask"])
-            m_z = x["mask"][:Bz]
-            z_scale = z_tgt.var((0, 1)).mean().clamp(min=1e-6)
-            lz = ((Z_hat[:Bz] - z_tgt) ** 2).mean(-1) / z_scale
-            latent_loss = (lz * m_z).sum() / m_z.sum().clamp(min=1.0)
-            recon = (self.latent_dec(self.encode_depth(recon_in, amp=True)) - recon_tgt).abs().mean()
+            latent_loss, latent_k, recon = self._depth_losses(Z_hat, z_tgt, x["mask"], recon_in, recon_tgt)
             total = loss + c["latent_weight"] * latent_loss + c["latent_recon_weight"] * recon
             self.opt_wm.zero_grad(set_to_none=not graph)
             total.backward()
@@ -1010,7 +1040,7 @@ class ACPRunner:
                 "e_last": e_last.detach(),
                 "bce": bce.detach(),
                 "latent": latent_loss.detach(),
-                "latent_k": (lz.detach()[:, -1] * m_z[:, -1]).sum() / m_z[:, -1].sum().clamp(min=1.0),
+                "latent_k": latent_k,
                 "recon": recon.detach(),
             }
         S_hat, logits = rollout_fn(x["s"], x["a"], x["a_prev"], x["xi_n"])
@@ -1140,7 +1170,7 @@ class ACPRunner:
             pick = eligible[torch.randint(0, len(eligible), (B,), device=self.device)]
         return self.buffer.starts_at(pick[:, 0], pick[:, 1], ODO_HIST)
 
-    def _plan(self, o_hist, scan, goal_noisy, eta_obs, *, observation_only=False):
+    def _plan(self, o_hist, scan, goal_noisy, eta_obs, *, observation_only=False, pose=None, aux=None):
         """Frozen planner on the imagined planner inputs (375 proprio + 3 goal + encoded 17 x 11 points): physical targets (B, 9, 3),
         validity (B, 9) and the per-env choice of the observation (planner with probability ``eta_obs``)."""
         with torch.no_grad():
@@ -1210,11 +1240,13 @@ class ACPRunner:
             choice = None
             goal_noisy = mdp.noisy_goal(goal)  # one noise sample per imagined state: the observation and the planner see the same goal
             if use_planner:
-                ptgt, pvalid, use = self._plan(o_hist, scan, goal_noisy, eta_obs, observation_only=not plan_rew and graph_eta is None)  # (the captured path: always the full batch)
-                Ptgt.append((targets_to_world(*mdp.estimated_pose(pelvis_hist, odo_delay, odo_drift), ptgt), pvalid))
+                pose = mdp.estimated_pose(pelvis_hist, odo_delay, odo_drift)
+                ptgt, pvalid, use = self._plan(o_hist, scan, goal_noisy, eta_obs, pose=pose, aux=aux,
+                                              observation_only=not plan_rew and graph_eta is None)
+                Ptgt.append((targets_to_world(*pose, ptgt), pvalid))
                 choice = (use, ptgt)
             obs = self.assemble(o_hist, scan, tgt, valid, goal_noisy, choice)
-            if aux is not None:
+            if aux is not None and self.auxiliary_obs_dim:
                 obs = torch.cat((obs, self.imagination_aux_obs(S, aux)), -1)
             a = self.actor_action(obs, z)
             if c["imagine_action_noise"] > 0:
@@ -1225,7 +1257,7 @@ class ACPRunner:
             elif self.wm_contact_spec:
                 step_args += (obs[:, self.targets_slice].detach() if self.wm_ref_contacts else None, wm_contact0)
             if aux is not None:
-                step_out, aux = self.imagine_aux_step(S, fk, a, a_prev, xi_n, aux)
+                step_out, aux = self.imagine_aux_step(S, fk, a, a_prev, xi_n, aux, z)
                 aux_history.append(aux)
             elif c["checkpoint_imagination"] and torch.is_grad_enabled():
                 step_out = torch.utils.checkpoint.checkpoint(self.step_wm, *step_args, use_reentrant=False)
@@ -1253,8 +1285,9 @@ class ACPRunner:
         if use_planner and plan_rew:
             o_hist = self.push(o_hist, S, fk, a_prev, xi)
             bp, bR, bw, scan, tgt, valid, goal, _, _, _, pelvis_hist = self.observe(fk, f, phase, origin, gpos, gyaw, gt, pelvis_hist, odo_delay, odo_drift, True)
-            ptgt, pvalid, _ = self._plan(o_hist, scan, mdp.noisy_goal(goal), eta_obs)
-            Ptgt.append((targets_to_world(*mdp.estimated_pose(pelvis_hist, odo_delay, odo_drift), ptgt), pvalid))
+            pose = mdp.estimated_pose(pelvis_hist, odo_delay, odo_drift)
+            ptgt, pvalid, _ = self._plan(o_hist, scan, mdp.noisy_goal(goal), eta_obs, pose=pose, aux=aux)
+            Ptgt.append((targets_to_world(*pose, ptgt), pvalid))
         return {"S0": S0, "f0": f0, "S": S, "f": f, "phase": phase, "origin": origin, "xi": xi, "xi_n": xi_n, "Ss": Ss, "As": As,
                 "Aps": Aps, "Aps2": Aps2, "Fs": Fs, "Ls": Ls, "Gs": Gs, "Ptgt": Ptgt, "Hard": Hard, "lp_hist": lp_hist, "ep0": ep0, "eta_rew": eta_rew, "plan_rew": plan_rew,
                 "Su": Su, "Reps": Reps, "fk0": fk0, "Fk": Fk, "Fkc": Fkc, "aux_history": aux_history}  # fmt: skip
@@ -1625,10 +1658,11 @@ class ACPRunner:
                             self.writer.add_scalar(k, v, self.it)
                     self.writer.flush()
                 latent_msg = (f"| z {row['latent/err_window']:.4f} rec {row['latent/recon_l1']:.4f} " if self.has_depth else "")
+                ep_length = f"{row['sim/episode_length']:.1f}" if stats_h["ep_len"] else "n/a"
                 print(f"it {self.it} | {wall_h:.3f} h | wm {row['wm/loss']:.4f} e8 {row['wm/err_8step']:.4f} bce {row['wm/contact_bce']:.4f} "
                       f"{latent_msg}| pi {row['policy/loss']:.3f} v {row['critic/value_loss']:.4f} "
                       f"imag_r {row['imagination/reward']:.3f} surv {row['imagination/survival']:.3f} | "
-                      f"ep_len {row['sim/episode_length']:.1f} term {term_frac:.2f} "
+                      f"ep_len {ep_length} term {term_frac:.2f} "
                       f"eta {row['stage2/eta_obs']:.2f}/{row['stage2/eta_rew']:.2f} {pen_msg}{planner_msg}| {ips:.2f} it/s mem {row['perf/max_mem_gb']:.1f}G"
                       + (f" | skipped {self.num_skipped_iterations}" if self.num_skipped_iterations else ""), flush=True)  # fmt: skip
                 if self.term_head is not None:

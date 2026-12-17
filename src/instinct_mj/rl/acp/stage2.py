@@ -451,17 +451,20 @@ class PlannerTrainer:
             valid_batch = batch["target_flag"].to(self.device).sum()  # Eq. 2 normalizes by the valid targets of the whole batch
             for sub in range(self.sub_batches):
                 sl = slice(sub * self.batch_size // self.sub_batches, (sub + 1) * self.batch_size // self.sub_batches)
-                proprio, goal, points = (batch[k][sl].to(self.device, torch.float32) for k in ("proprio", "goal", "points"))
-                tpos, tflag = batch["target_pos"][sl].to(self.device, torch.float32), batch["target_flag"][sl].to(self.device)
-                loss, parts = planner_loss(
-                    self.planner(proprio, goal, points), points, tpos, tflag, affordance_norm=valid_batch, occupancy_weight=1.0 / self.sub_batches
-                )  # the sub-batch losses sum to the loss of the whole batch
+                loss, parts = self.batch_loss(batch, sl, valid_batch)
                 loss.backward()
                 for k, v in parts.items():
                     acc[k] = acc.get(k, 0.0) + (v if k == "affordance" else v / self.sub_batches)  # affordance: already a share of the batch
             self.opt.step()
             self.num_updates += 1
         return {k: float(v) / self.updates_per_iter for k, v in acc.items()}
+
+    def batch_loss(self, batch, sl, valid_batch):
+        proprio, goal, points = (batch[k][sl].to(self.device, torch.float32) for k in ("proprio", "goal", "points"))
+        tpos, tflag = batch["target_pos"][sl].to(self.device, torch.float32), batch["target_flag"][sl].to(self.device)
+        return planner_loss(
+            self.planner(proprio, goal, points), points, tpos, tflag, affordance_norm=valid_batch, occupancy_weight=1.0 / self.sub_batches
+        )
 
     def state_dict(self) -> dict:
         return dict(planner=self.planner.state_dict(), opt=self.opt.state_dict(), num_updates=self.num_updates)

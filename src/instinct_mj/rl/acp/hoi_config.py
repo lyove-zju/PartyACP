@@ -16,6 +16,8 @@ class ACPHoiRunnerCfg(ACPRunnerCfg):
     """Maximum number of movable rigid-body objects K tracked simultaneously per environment."""
     obj_points_per_face: int = 6
     """Surface samples per box face for HoiAttentionContactPlanner (total M = 6 * obj_points_per_face)."""
+    hoi_object_min_segment: int = 1
+    """Consecutive control frames for a box contact. A single impact can impart momentum."""
     obj_prop_dim: int = 5
     """Per-object static property vector dim: half_extents(3) + mass(1) + friction(1)."""
 
@@ -24,6 +26,8 @@ class ACPHoiRunnerCfg(ACPRunnerCfg):
     """Weight of ``hoi_object_wm_loss`` relative to robot generalized-coordinate WM loss."""
     obj_contact_loss_weight: float = 0.5
     """Weight of the 9-link object-contact BCE head in the world-model update."""
+    object_gate_bce_weight: float = 0.5
+    """Weight of the max-over-links BCE used to calibrate the object motion gate."""
     object_velocity_gate: bool = False
     """Gate object increments with the predicted contact and the current object speed."""
     decoupled_object_dynamics: bool = False
@@ -38,6 +42,8 @@ class ACPHoiRunnerCfg(ACPRunnerCfg):
     """Auxiliary per-link BCE coefficient when calibrate_contact_geometry is enabled."""
     hoi_warm_start_wm: str = ""
     """Static ACP sidecar for zero-init transfer, or a raw decoupled HOI state dict to retain both object branches."""
+    freeze_hoi_wm: bool = False
+    """Evaluate replay losses without updating world-model weights or input statistics."""
     hoi_warm_start_actor: str = ""
     """Optional flat ACP model_*.pt checkpoint. Expand the actor and policy normalization for the box observation."""
 

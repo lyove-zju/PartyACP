@@ -12,6 +12,7 @@ from __future__ import annotations
 import math
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from instinct_mj.rl.supermimic.mdp import invariant_features
 from instinct_mj.rl.supermimic.networks import WorldModel, mlp, run_mlp
@@ -334,7 +335,18 @@ class MultiObjectWorldModel(WorldModel):
             nn.init.zeros_(self.contact_geometry_net[-1].bias)
 
     def load_hoi_weights(self, state: dict[str, torch.Tensor]) -> None:
-        """Transfer a missing or six-input geometry head while strictly checking all other keys."""
+        """Migrate geometry and append zero visual channels to nonvisual checkpoints."""
+        if self.z_dim and state["net.0.weight"].shape[1] == self.in_dim:
+            state = dict(state)
+            # Retain all robot/object/contact rows. The initial z prediction is z_next = z.
+            state["net.0.weight"] = F.pad(state["net.0.weight"], (0, self.z_dim))
+            last = f"net.{len(self.net) - 1}"
+            state[last + ".weight"] = F.pad(state[last + ".weight"], (0, 0, 0, self.z_dim))
+            state[last + ".bias"] = F.pad(state[last + ".bias"], (0, self.z_dim))
+            for name, value in (("z_mean", 0.), ("z_std", 1.), ("dz_std", 1.)):
+                if state[name].numel():
+                    raise ValueError("Nonvisual checkpoint has nonempty latent statistics.")
+                state[name] = state[name].new_full((self.z_dim,), value)
         first = "contact_geometry_net.0.weight"
         if self.calibrate_contact_geometry and first in state and state[first].shape == (32, 6):
             # Preserve legacy logits by undoing the input scaling in the first
@@ -363,7 +375,7 @@ class MultiObjectWorldModel(WorldModel):
         old_w0 = state["net.0.weight"]
         old_in_with_z = old_w0.shape[1]
         old_z = old_in_with_z - old_in
-        if old_z != self.z_dim:
+        if old_z and old_z != self.z_dim:
             raise ValueError(f"z_dim mismatch during warm-start: checkpoint {old_z} vs model {self.z_dim}")
 
         with torch.no_grad():
@@ -377,7 +389,7 @@ class MultiObjectWorldModel(WorldModel):
             # First linear layer: [base_in | obj_in (zeros) | z]
             w0 = torch.zeros_like(dst["net.0.weight"])
             w0[:, :old_in] = old_w0[:, :old_in]
-            if self.z_dim > 0:
+            if old_z:
                 w0[:, self.in_dim :] = old_w0[:, old_in:]
             dst["net.0.weight"] = w0
             dst["net.0.bias"] = state["net.0.bias"].clone()
@@ -413,7 +425,7 @@ class MultiObjectWorldModel(WorldModel):
             w_last[c_dst : c_dst + c_n] = w_last_src[c_src : c_src + c_n]
             b_last[c_dst : c_dst + c_n] = b_last_src[c_src : c_src + c_n]
             # Visual latent head
-            if self.z_dim > 0:
+            if old_z:
                 w_last[-self.z_dim :] = w_last_src[-self.z_dim :]
                 b_last[-self.z_dim :] = b_last_src[-self.z_dim :]
 

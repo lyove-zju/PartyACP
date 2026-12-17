@@ -16,7 +16,10 @@ def label_episode(
     min_segment: int = 10,
     horizon: int = 75,
     footprint: tuple[tuple[float, float], tuple[float, float]] = ((-0.8, 0.8), (-0.5, 0.5)),
-) -> tuple[torch.Tensor, torch.Tensor]:
+    *,
+    on_object: torch.Tensor | None = None,
+    object_min_segment: int = 1,
+) -> tuple[torch.Tensor, ...]:
     """contact_force_z (T, 9), body_pos_w (T, 9, 3), base_pos_w (T, 3), base_yaw (T,), all at 50 Hz. ``contact_force_z`` is the vertical contact force [N] (paper: |F_z| > 1 N).
 
     Returns target_pos (T, 9, 3) in the gravity-aligned, yaw-rotated, base-centered frame of each step and
@@ -26,10 +29,14 @@ def label_episode(
     contact = contact_force_z.abs() > force_threshold
     # drop contact segments shorter than ``min_segment`` steps
     prev = torch.cat([torch.zeros_like(contact[:1]), contact[:-1]])
-    run_id = torch.cumsum((contact & ~prev).long(), dim=0) * contact  # 0 = no contact
+    if on_object is not None:
+        # A planted foot can transfer directly from floor to box without an unloaded frame.
+        prev[1:] &= on_object[1:] == on_object[:-1]
+    start = contact & ~prev
+    run_id = torch.cumsum(start.long(), dim=0) * contact  # 0 = no contact
     counts = torch.zeros(T + 1, nb, dtype=torch.long, device=dev).scatter_add_(0, run_id, torch.ones_like(run_id))
-    keep = contact & (counts.gather(0, run_id) >= min_segment)
-    onset = keep & ~torch.cat([torch.zeros_like(keep[:1]), keep[:-1]])
+    minimum = min_segment if on_object is None else torch.where(on_object, object_min_segment, min_segment)
+    onset = start & (counts.gather(0, run_id) >= minimum)
     # next onset strictly after t: reverse cumulative min over the onset indices
     idx = torch.arange(T, device=dev)[:, None].expand(T, nb)
     rc = torch.where(onset, idx, torch.full_like(idx, T)).flip(0).cummin(0).values.flip(0)
@@ -42,6 +49,11 @@ def label_episode(
     p_b = torch.stack([c * d[..., 0] + s * d[..., 1], -s * d[..., 0] + c * d[..., 1], d[..., 2]], dim=-1)
     (x0, x1), (y0, y1) = footprint
     flag = exists & (p_b[..., 0] >= x0) & (p_b[..., 0] <= x1) & (p_b[..., 1] >= y0) & (p_b[..., 1] <= y1)
+    if on_object is not None:
+        # Only terrain candidates are restricted to the scanner footprint.
+        obj = exists & on_object[nxt.clamp(max=T - 1), torch.arange(nb, device=dev)[None]]
+        flag |= obj
+        return p_b * flag[..., None], flag, obj
     return p_b * flag[..., None], flag
 
 
@@ -54,10 +66,13 @@ def label_episode_hoi(
     min_segment: int = 10,
     horizon: int = 75,
     footprint: tuple[tuple[float, float], tuple[float, float]] = ((-0.8, 0.8), (-0.5, 0.5)),
-) -> tuple[torch.Tensor, torch.Tensor]:
+    *,
+    on_object: torch.Tensor | None = None,
+    object_min_segment: int = 1,
+) -> tuple[torch.Tensor, ...]:
     """3D contact-force hindsight labeling for movable-object HOI (``||F_xyz|| > force_threshold``).
 
-    Handles lateral pushes, bimanual box carries, and side grasps where horizontal forces dominate.
+    With on_object, return a third mask identifying future object contacts, including brief push impulses.
     """
     force_norm = contact_force_xyz.norm(dim=-1)  # (T, 9)
     return label_episode(
@@ -69,6 +84,8 @@ def label_episode_hoi(
         min_segment=min_segment,
         horizon=horizon,
         footprint=footprint,
+        on_object=on_object,
+        object_min_segment=object_min_segment,
     )
 
 
@@ -115,7 +132,7 @@ class HindsightReplay:
 class HoiHindsightReplay(HindsightReplay):
     """GPU ring buffer for ``HoiAttentionContactPlanner`` storing terrain points + K*M object surface points."""
 
-    def __init__(self, capacity: int, num_obj_points: int, obj_pt_feat_dim: int = 9, device: str = "cpu"):
+    def __init__(self, capacity: int, num_obj_points: int, obj_pt_feat_dim: int = 9, device: str = "cpu", *, track_source=False):
         self.capacity, self.device = capacity, device
         self.shapes = dict(
             proprio=(PROPRIO_HIST_STEPS * PROPRIO_STEP_DIM,),
@@ -127,7 +144,9 @@ class HoiHindsightReplay(HindsightReplay):
             target_pos=(9, 3),
             target_flag=(9,),
         )
-        bool_keys = {"target_flag", "obj_points_valid"}
+        if track_source:
+            self.shapes["target_object"] = (9,)
+        bool_keys = {"target_flag", "obj_points_valid", "target_object"}
         self.data = {
             k: torch.zeros(capacity, *s, dtype=torch.bool if k in bool_keys else torch.float32, device=device)
             for k, s in self.shapes.items()

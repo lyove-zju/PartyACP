@@ -17,9 +17,11 @@ from .acp_env_cfg import AcpTrackEnvCfg
 
 BOX_ENTITY = "hoi_box"
 BOX_CONTACT_SENSOR = "hoi_box_contact"
+BOX_POINT_SENSOR = "hoi_box_contact_points"
 BOX_OBSERVATION_DIM = OBJ_FEAT_DIM + 5 + 3
 BOX_REWARD_WEIGHTS = {"move_obj2goal": 15.0, "place_obj_at_goal": 20.0, "stop_obj_at_goal": 20.0}
 BOX_REWARD_NAMES = tuple(BOX_REWARD_WEIGHTS)
+BOX_STOP_SIGMA = 0.45  # Training reward only. Evaluation still uses 0.15 m/s.
 
 
 @dataclass(frozen=True)
@@ -73,6 +75,15 @@ def add_acp_box(cfg: AcpTrackEnvCfg, box: AcpBoxCfg) -> None:
             reduce="netforce",
             history_length=cfg.decimation,
         ),
+        ContactSensorCfg(
+            name=BOX_POINT_SENSOR,
+            primary=ContactMatch(mode="body", pattern=CONTACT_LINKS, entity="robot"),
+            secondary=ContactMatch(mode="geom", pattern="surface", entity=BOX_ENTITY),
+            secondary_policy="error",
+            fields=("found", "force", "pos"),
+            reduce="maxforce",
+            num_slots=1,
+        ),
     )
     cfg.events["reset_hoi_box"] = EventTermCfg(
         mode="reset",
@@ -117,7 +128,7 @@ def box_rewards(obj, goal, valid, *, hard=False):
     distance_sq = (position[..., :2] - goal[..., :2]).square().sum(-1)
     speed_sq = velocity[..., :2].square().sum(-1)
     place = torch.exp(-distance_sq / 0.25**2)
-    stop = place * torch.exp(-speed_sq / 0.15**2)
+    stop = place * torch.exp(-speed_sq / BOX_STOP_SIGMA**2)
     weights = valid.float() / valid.sum(-1, keepdim=True).clamp_min(1)
     return {
         "move_obj2goal": (move * weights).sum(-1),
@@ -132,8 +143,17 @@ def reward_box(env, box: AcpBoxCfg, term: str):
     return box_rewards(obj, box_goal_position(env, box), valid, hard=True)[term]
 
 
+def configure_box_observation(cfg: AcpTrackEnvCfg, box: AcpBoxCfg) -> None:
+    """Only the heightmap baseline observes the object state and relative goal."""
+    policy = cfg.observations["policy"].terms
+    if cfg.tracker_perception == "depth":
+        policy.pop(BOX_ENTITY, None)
+    else:
+        policy[BOX_ENTITY] = ObservationTermCfg(func=observe_box, params={"box": box})
+
+
 def add_acp_box_objective(cfg: AcpTrackEnvCfg, box: AcpBoxCfg) -> None:
     add_acp_box(cfg, box)
-    cfg.observations["policy"].terms["hoi_box"] = ObservationTermCfg(func=observe_box, params={"box": box})
+    configure_box_observation(cfg, box)
     for name, weight in BOX_REWARD_WEIGHTS.items():
         cfg.rewards["rewards"][name] = RewardTermCfg(func=reward_box, params={"box": box, "term": name}, weight=weight)

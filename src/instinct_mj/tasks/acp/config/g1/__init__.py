@@ -154,6 +154,60 @@ def _acp_box_runner_cfg():
     return G1AcpBoxRunnerCfg()
 
 
+def _acp_depth_box_env_cfg():
+    from .hoi_box_cfg import G1AcpBoxEnvCfg
+
+    return G1AcpBoxEnvCfg(tracker_perception="depth", run_name="g1AcpDepthBoxV1")
+
+
+def _acp_depth_box_runner_cfg():
+    from .hoi_box_cfg import G1AcpDepthBoxRunnerCfg
+
+    return G1AcpDepthBoxRunnerCfg()
+
+
+def _acp_box_stage2_runner_cfg():
+    from .hoi_box_cfg import G1AcpBoxStage2RunnerCfg
+
+    return G1AcpBoxStage2RunnerCfg()
+
+
+def _acp_depth_box_stage2_runner_cfg():
+    from .hoi_box_cfg import G1AcpDepthBoxStage2RunnerCfg
+
+    return G1AcpDepthBoxStage2RunnerCfg()
+
+
+register_instinct_task(
+    task_id="Instinct-ACP-Box-Stage2-G1-v1",
+    env_cfg_factory=_acp_box_env_cfg,
+    play_env_cfg_factory=_acp_box_env_cfg,
+    instinct_rl_cfg_factory=_acp_box_stage2_runner_cfg,
+    env_entry_point=ACP_ENV_ENTRY_POINT,
+    runner_entry_point="instinct_mj.rl.acp.hoi_runner:AcpBoxRunner",
+)
+
+
+register_instinct_task(
+    task_id="Instinct-ACP-Depth-Box-Stage2-G1-v1",
+    env_cfg_factory=_acp_depth_box_env_cfg,
+    play_env_cfg_factory=_acp_depth_box_env_cfg,
+    instinct_rl_cfg_factory=_acp_depth_box_stage2_runner_cfg,
+    env_entry_point=ACP_ENV_ENTRY_POINT,
+    runner_entry_point="instinct_mj.rl.acp.hoi_runner:AcpBoxRunner",
+)
+
+
+register_instinct_task(
+    task_id="Instinct-ACP-Depth-Box-Track-G1-v1",
+    env_cfg_factory=_acp_depth_box_env_cfg,
+    play_env_cfg_factory=_acp_depth_box_env_cfg,
+    instinct_rl_cfg_factory=_acp_depth_box_runner_cfg,
+    env_entry_point=ACP_ENV_ENTRY_POINT,
+    runner_entry_point="instinct_mj.rl.acp.hoi_runner:AcpBoxRunner",
+)
+
+
 register_instinct_task(
     task_id="Instinct-ACP-Box-Track-G1-v1",
     env_cfg_factory=_acp_box_env_cfg,
