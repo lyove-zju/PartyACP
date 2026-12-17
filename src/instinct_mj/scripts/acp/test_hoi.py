@@ -20,6 +20,7 @@ from instinct_mj.rl.acp.hoi_mdp import (
 from instinct_mj.rl.acp.hoi_planner import HoiAttentionContactPlanner, hoi_planner_loss
 from instinct_mj.rl.acp.hoi_runner import AcpBoxRunner
 from instinct_mj.rl.acp.hoi_stage2 import BoxSurface, HoiEpisodeRecorder, HoiPlannerTrainer, merge_contacts
+from instinct_mj.rl.acp.hoi_stage3_runner import AcpBoxStage3Runner, actor_objective, goal_return
 from instinct_mj.rl.acp.hoi_warm_start import expand_flat_actor
 from instinct_mj.rl.acp.hoi_world_model import (
     OBJ_STATE_DIM,
@@ -41,6 +42,49 @@ from instinct_mj.rl.acp.rays import ScanFloorRunningNorm
 from instinct_mj.rl.supermimic.mdp import flatten_state
 from instinct_mj.rl.supermimic.networks import WorldModel
 from instinct_mj.tasks.acp.hoi_scene import box_rewards
+
+
+def test_stage3_separate_returns_and_warmup():
+    rewards = torch.tensor([[1., 1.], [2., 2.]], requires_grad=True)
+    alive = torch.tensor([[0., 1.], [0., .5]])
+    terminal = torch.tensor([10., 8.], requires_grad=True)
+    box = goal_return(rewards, alive, terminal, .5)
+    torch.testing.assert_close(box, torch.tensor([1., 3.]))
+    ref = torch.tensor([2., 4.], requires_grad=True)
+    scales = torch.tensor([2., 1.])
+    warm = actor_objective(ref, box, scales, .5, True)
+    assert torch.autograd.grad(warm, terminal, allow_unused=True)[0] is None
+    loss = actor_objective(ref, box, scales, .5, False)
+    dr, db, dt = torch.autograd.grad(loss, (ref, rewards, terminal))
+    torch.testing.assert_close(dr, torch.full((2,), -.125))
+    torch.testing.assert_close(db, torch.tensor([[-.25, -.25], [0., -.125]]))
+    torch.testing.assert_close(dt, torch.tensor([0., -.03125]))
+
+
+def test_stage3_value_bounds_and_gae_are_independent():
+    r = AcpBoxStage3Runner.__new__(AcpBoxStage3Runner)
+    weights = dict(track=10., penalty=-2., move_obj2goal=15., place_obj_at_goal=20., stop_obj_at_goal=20.)
+    r.cfg = dict(gamma=.5, lam=.95)
+    r.mdp = SimpleNamespace(weights=lambda eta: weights,
+                            max_step_reward=lambda eta, names: sum(max(weights[k], 0.) for k in names) * .02)
+    r.update_value_bound(1.)
+    assert r.v_max == pytest.approx(.4) and r.v_max_goal == pytest.approx(2.2)
+    x = torch.ones(3, 2, requires_grad=True)
+    rewards = torch.full((2, 2), 5., requires_grad=True)
+    for cap in (r.v_max, r.v_max_goal):
+        targets = r._gae_targets(torch.nn.Identity(), x, rewards, torch.zeros_like(rewards), cap)
+        assert not targets.requires_grad
+        torch.testing.assert_close(targets, torch.full_like(rewards, cap))
+
+
+def test_overflow_does_not_splice_terminal_frame_into_hindsight():
+    recorder = HoiEpisodeRecorder(2, 2, "cpu")
+    for t in range(4):
+        recorder.step(phase=torch.full((2,), float(t)))
+    torch.testing.assert_close(recorder.data["phase"][0, :2], torch.tensor([0., 1.]))
+    with pytest.warns(RuntimeWarning, match="Dropping 1"):
+        assert recorder.finish(torch.tensor([0]), None, success_only=False, threshold=1., object_min_segment=1) == (0, 0)
+    assert recorder.overflow_episodes == 1 and recorder.count.tolist() == [0, 4]
 
 
 def test_stage2_static_and_dual_checkpoint(tmp_path):

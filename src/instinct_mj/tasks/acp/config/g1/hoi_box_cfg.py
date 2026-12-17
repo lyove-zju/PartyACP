@@ -70,3 +70,21 @@ class G1AcpBoxStage2RunnerCfg(G1AcpBoxRunnerCfg):
 class G1AcpDepthBoxStage2RunnerCfg(G1AcpBoxStage2RunnerCfg):
     experiment_name: str = "g1AcpDepthBoxStage2V1"
     policy: AcpDepthPolicyCfg = field(default_factory=AcpDepthPolicyCfg)
+
+
+@dataclass(kw_only=True)
+class G1AcpBoxStage3RunnerCfg(G1AcpBoxStage2RunnerCfg):
+    """Motion and object-goal critics on the same single-box trajectory."""
+
+    experiment_name: str = "g1AcpBoxStage3V1"
+    contact_source: str = "planner"
+    vfs_lr: float = 1e-3
+    vfs_warmup_iters: int = 500
+    return_norm_momentum: float = .99
+    box_goal_weight: float = .5
+
+
+@dataclass(kw_only=True)
+class G1AcpDepthBoxStage3RunnerCfg(G1AcpBoxStage3RunnerCfg):
+    experiment_name: str = "g1AcpDepthBoxStage3V1"
+    policy: AcpDepthPolicyCfg = field(default_factory=AcpDepthPolicyCfg)

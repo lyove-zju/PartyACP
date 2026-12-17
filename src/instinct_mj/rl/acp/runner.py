@@ -1698,6 +1698,12 @@ class ACPRunner:
         """Also store the git status / diff of the repo containing ``repo_path`` with the run (``learn`` writes them)."""
         self.git_status_repos.append(repo_path)
 
+    def extra_sidecar_state(self) -> dict:
+        return {}
+
+    def restore_extra_sidecar(self, checkpoint: dict) -> None:
+        """Restore task-specific state after the shared modules and optimizers."""
+
     def save(self, path: str, infos=None) -> None:
         """``path``: ``OnPolicyRunner`` checkpoint format (directly playable). Sidecar: world model, critic, their optimizers
         and the training state (resume)."""
@@ -1718,6 +1724,7 @@ class ACPRunner:
             **({"latent_dec": self.latent_dec.state_dict()} if self.latent_dec is not None else {}),
             **({"planner_trainer": self.planner_trainer.state_dict()} if self.planner_trainer is not None else {}),
             **({"term_head": self.term_head.state_dict(), "opt_term": self.opt_term.state_dict()} if self.term_head is not None else {}),
+            **self.extra_sidecar_state(),
         }, self._sidecar(path))  # fmt: skip
 
     @staticmethod
@@ -1806,6 +1813,7 @@ class ACPRunner:
             self.term_head.load_state_dict(ck["term_head"]), self.opt_term.load_state_dict(ck["opt_term"])
         if self.planner_trainer is not None and "planner_trainer" in ck:  # a Stage 1 sidecar has no planner: it starts from its initial weights
             self.planner_trainer.load_state_dict(ck["planner_trainer"])
+        self.restore_extra_sidecar(ck)
 
     def train_mode(self) -> None:
         """Training mode of the policy and the normalizers (``OnPolicyRunner.train_mode``)."""

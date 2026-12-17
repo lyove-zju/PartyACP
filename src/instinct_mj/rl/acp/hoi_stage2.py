@@ -1,5 +1,7 @@
 """Box-aware contact planning and per-episode hindsight in the scanner's estimated yaw frame."""
 
+import warnings
+
 import torch
 
 from instinct_mj.rl.supermimic.rotations import axis_angle_to_mat
@@ -44,7 +46,10 @@ class HoiEpisodeRecorder:
     """Bounded per-env storage. Preserve pre-action inputs and never label across a reset."""
 
     def __init__(self, num_envs, steps, device):
+        if steps < 1:
+            raise ValueError("Recorder capacity must be positive.")
         self.steps = steps
+        self.overflow_episodes = 0
         self.rows = torch.arange(num_envs, device=device)
         self.count = torch.zeros_like(self.rows)
         self.data = {}
@@ -53,19 +58,25 @@ class HoiEpisodeRecorder:
         if not self.data:
             for name, value in values.items():
                 dtype = torch.float16 if name in ("proprio", "points", "goal") else value.dtype
-                self.data[name] = torch.empty(len(self.rows), self.steps, *value.shape[1:], device=value.device, dtype=dtype)
-        # Keep the latest terminal frame when an episode runs to the configured time limit.
-        t = self.count.clamp_max(self.steps - 1)
+                self.data[name] = torch.empty(len(self.rows), self.steps + 1, *value.shape[1:], device=value.device, dtype=dtype)
+        # The spare slot absorbs overflow without corrupting the contiguous prefix or syncing the GPU every step.
+        t = self.count.clamp_max(self.steps)
         for name, buf in self.data.items():
             buf[self.rows, t] = values[name].to(buf.dtype)
         self.count += 1
 
     def finish(self, ids, replay, *, success_only, threshold, object_min_segment):
-        lengths = self.count[ids].clamp_max(self.steps)
+        lengths = self.count[ids]
         phases = self.data["phase"]
-        info = torch.stack((ids, lengths, phases[ids, 0], phases[ids, lengths - 1]), -1).tolist()
+        info = torch.stack((ids, lengths, phases[ids, 0], phases[ids, (lengths - 1).clamp(0, self.steps)]), -1).tolist()
+        overflow = sum(length > self.steps for _, length, _, _ in info)
+        if overflow:
+            self.overflow_episodes += overflow
+            warnings.warn(f"Dropping {overflow} HOI episodes longer than {self.steps} frames.", RuntimeWarning, stacklevel=2)
         episodes = samples = 0
         for row, length, start, end in info:
+            if not 0 < length <= self.steps:
+                continue
             if success_only and not episode_success_reference(start, end):
                 continue
             batch = {name: value[int(row), :int(length)] for name, value in self.data.items()}

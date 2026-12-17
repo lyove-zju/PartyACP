@@ -108,7 +108,88 @@ class ACPStage3Buffer(ACPReplayBuffer):
         return idx[self.is_goal[idx[:, 1]] == goal]
 
 
-class ACPStage3Runner(ACPRunner):
+class Stage3CriticUpdates:
+    """Shared reference returns, running scales and independent critic fits for Stage 3 tasks."""
+
+    def _fit_critic(self, critic, opt, X: torch.Tensor, targets: torch.Tensor, graph: bool = False) -> torch.Tensor:
+        """Official critic fit on the raw features: ``critic_epochs`` epochs of ``critic_minibatches`` minibatches of ONE permutation."""
+        c, dev = self.cfg, self.device
+        Xf, Yf = X[:-1].reshape(-1, X.shape[-1]), targets.reshape(-1)
+        n = Xf.shape[0]
+        mb = n // c["critic_minibatches"]
+        v_loss = torch.zeros((), device=dev)
+        perm = torch.randperm(n, device=dev)
+        for _ in range(c["critic_epochs"]):
+            for i in range(c["critic_minibatches"]):
+                idx = perm[i * mb : (i + 1) * mb]
+                v_loss = ((critic(Xf[idx]) - Yf[idx]) ** 2).mean()
+                opt.zero_grad(set_to_none=not graph)  # (a captured update zeroes the gradients in place)
+                v_loss.backward()
+                nn.utils.clip_grad_norm_(critic.parameters(), 1.0)
+                opt.step()
+        return v_loss.detach()
+
+    def _gae_targets(self, critic, X: torch.Tensor, rews: torch.Tensor, dones: torch.Tensor, v_max) -> torch.Tensor:
+        """GAE(lambda) targets of one critic: raw values inside the lambda return, the targets clamped at the analytic bound ``v_max`` of that critic's objective (official)."""
+        c = self.cfg
+        with torch.no_grad():
+            return lambda_return_targets(rews, dones, critic(X), c["gamma"], c["lam"]).clamp(max=v_max)
+
+    def _survival(self, d: torch.Tensor, graph: bool) -> torch.Tensor:
+        """``cumprod(1 - d)`` over the steps (the backward of ``torch.cumprod`` synchronizes with the host: a captured update multiplies step by step)."""
+        if graph:
+            return torch.stack(list(itertools.accumulate((1 - d).unbind(0), torch.mul)))
+        return torch.cumprod(1 - d, 0)
+
+    def _return_ref(self, im: dict, B: int, v_max, graph: bool = False, *, extra=None) -> dict:
+        """Discounted imagination return of the reference starts (Vm bootstrap, termination head) as in ``ACPRunner.policy_update``. The forward kinematics of the imagined states are
+        the ones the imagination computed (``im["Fk"]``, ``im["fk0"]``): nothing is recomputed here."""
+        c, mdp, dev, HZ = self.cfg, self.mdp, self.device, self.horizon
+        S0, f0, S, f, phase, origin, xi, xi_n = im["S0"], im["f0"], im["S"], im["f"], im["phase"], im["origin"], im["xi"], im["xi_n"]
+        Ss, As, Aps, Aps2, Fs, Ls, Gs = im["Ss"], im["As"], im["Aps"], im["Aps2"], im["Fs"], im["Ls"], im["Gs"]
+        flat = lambda xs: torch.stack(xs).flatten(0, 1)  # noqa: E731  (H*B, ...)
+        rep = lambda x: x.unsqueeze(0).expand(HZ, *x.shape).flatten(0, 1)  # noqa: E731
+        S_all = tuple(flat([St[i] for St in Ss]) for i in range(6))
+        fk_all = tuple(torch.stack([F_[i] for F_ in im["Fk"]]).flatten(0, 1) for i in range(4))  # kin.forward_all of S_all
+        planned = (torch.stack([p[0] for p in im["Ptgt"][1:]]).flatten(0, 1), torch.stack([p[1] for p in im["Ptgt"][1:]]).flatten(0, 1))
+        eta_rew = im["eta_rew"] if torch.is_tensor(im["eta_rew"]) else torch.tensor(im["eta_rew"], device=dev)
+        qd_start = torch.cat((S0[5].unsqueeze(0), torch.stack([St[5] for St in Ss[:-1]])), 0).flatten(0, 1)
+        r, d, terms = self.reward_term(S_all, qd_start, flat(Fs), rep(phase), rep(origin), flat(As), flat(Aps), flat(Aps2), rep(xi), flat(Ls),
+                                       im["lp_hist"], im["ep0"], planned, eta_rew, HZ, fk_all)  # fmt: skip
+        G1 = torch.stack(Gs[1:]).flatten(0, 1)
+        X1 = self.critic_input(S_all, flat(Fs), rep(phase), rep(origin), rep(xi_n), G1[:, :3], G1[:, 3], fk_all) if c["term_source"] != "analytic" else None
+        d, term_stats = self.apply_term_source(d, X1)  # reference starts only; the goal starts keep the analytic fall
+        r, d = r.view(HZ, B), d.view(HZ, B)
+        alive = self._survival(d, graph)
+        c_t = torch.cat((torch.ones(1, B, device=dev), alive[:-1]), 0)
+        disc = c["gamma"] ** torch.arange(HZ, device=dev, dtype=torch.float32).unsqueeze(-1)
+        terminal = self.critic_input(S, f, phase, origin, xi_n, Gs[-1][:, :3], Gs[-1][:, 3], im["Fk"][-1])
+        if extra is not None:
+            terminal = torch.cat((terminal, extra[-1]), -1)
+        J = (disc * c_t * r).sum(0) + (c["gamma"] ** HZ) * alive[-1] * self.value_bound(self.critic(terminal), v_max)
+        with torch.no_grad():
+            S_c = tuple(torch.cat((S0[i].unsqueeze(0), torch.stack([St[i].detach() for St in Ss])), 0).flatten(0, 1) for i in range(6))
+            fk_c = tuple(torch.cat((im["fk0"][i].unsqueeze(0), torch.stack([F_[i].detach() for F_ in im["Fk"]])), 0).flatten(0, 1) for i in range(4))  # kin.forward_all of S_c
+            f_c = torch.cat((f0.unsqueeze(0), torch.stack(Fs)), 0).flatten()
+            rep1 = lambda x: x.unsqueeze(0).expand(HZ + 1, *x.shape).flatten(0, 1)  # noqa: E731
+            Gc = torch.stack(Gs).flatten(0, 1)
+            X = self.critic_input(S_c, f_c, rep1(phase), rep1(origin), rep1(xi_n), Gc[:, :3], Gc[:, 3], fk_c).view(HZ + 1, B, -1)
+            if extra is not None:
+                X = torch.cat((X, extra.detach()), -1)
+        terms = {k: v.detach().view(HZ, B).mean() for k, v in terms.items()}
+        terms.update(term_stats)
+        return {"J": J, "X": X, "alive": alive, "terminal": terminal, "rews": r.detach(), "dones": d.detach(), "survival": alive[-1].mean().detach(), "terms": terms,
+                "reward": (c_t * r).detach().sum(0).mean() / HZ / mdp.dt, "S_all": S_all, "hard": torch.stack(im["Hard"]).mean()}  # fmt: skip
+
+    def _scale(self, J: torch.Tensor, prev: torch.Tensor, has_prev: torch.Tensor) -> torch.Tensor:
+        """Running standard deviation of the regime's discounted return (separate normalization of the two regimes): ``prev`` is the running value (``has_prev``: it exists, else
+        the batch's standard deviation starts it)."""
+        std = J.detach().std().clamp(min=1e-3)
+        m = self.cfg["return_norm_momentum"]
+        return torch.where(has_prev, m * prev + (1 - m) * std, std)
+
+
+class ACPStage3Runner(Stage3CriticUpdates, ACPRunner):
     """Trainer of the mixed Stage 3 env; see the module docstring. Public API as :class:`ACPRunner`."""
 
     policy_graph_capable = True  # ``cuda_graph_policy``: ``policy_update`` is the captured ``_policy_graph_step`` (see ``check_policy_graph_options``)
@@ -341,71 +422,6 @@ class ACPStage3Runner(ACPRunner):
                 "f0": s["f"], "phase": s["phase"], "origin": s["origin"], "contact_prev0": s["contact_prev"]}  # fmt: skip
 
     # ------------------------------------------------------------------------------------------------
-    def _fit_critic(self, critic, opt, X: torch.Tensor, targets: torch.Tensor, graph: bool = False) -> torch.Tensor:
-        """Official critic fit on the raw features: ``critic_epochs`` epochs of ``critic_minibatches`` minibatches of ONE permutation."""
-        c, dev = self.cfg, self.device
-        Xf, Yf = X[:-1].reshape(-1, X.shape[-1]), targets.reshape(-1)
-        n = Xf.shape[0]
-        mb = n // c["critic_minibatches"]
-        v_loss = torch.zeros((), device=dev)
-        perm = torch.randperm(n, device=dev)
-        for _ in range(c["critic_epochs"]):
-            for i in range(c["critic_minibatches"]):
-                idx = perm[i * mb : (i + 1) * mb]
-                v_loss = ((critic(Xf[idx]) - Yf[idx]) ** 2).mean()
-                opt.zero_grad(set_to_none=not graph)  # (a captured update zeroes the gradients in place)
-                v_loss.backward()
-                nn.utils.clip_grad_norm_(critic.parameters(), 1.0)
-                opt.step()
-        return v_loss.detach()
-
-    def _gae_targets(self, critic, X: torch.Tensor, rews: torch.Tensor, dones: torch.Tensor, v_max) -> torch.Tensor:
-        """GAE(lambda) targets of one critic: raw values inside the lambda return, the targets clamped at the analytic bound ``v_max`` of that critic's objective (official)."""
-        c = self.cfg
-        with torch.no_grad():
-            return lambda_return_targets(rews, dones, critic(X), c["gamma"], c["lam"]).clamp(max=v_max)
-
-    def _survival(self, d: torch.Tensor, graph: bool) -> torch.Tensor:
-        """``cumprod(1 - d)`` over the steps (the backward of ``torch.cumprod`` synchronizes with the host: a captured update multiplies step by step)."""
-        if graph:
-            return torch.stack(list(itertools.accumulate((1 - d).unbind(0), torch.mul)))
-        return torch.cumprod(1 - d, 0)
-
-    def _return_ref(self, im: dict, B: int, v_max, graph: bool = False) -> dict:
-        """Discounted imagination return of the reference starts (Vm bootstrap, termination head) as in ``ACPRunner.policy_update``. The forward kinematics of the imagined states are
-        the ones the imagination computed (``im["Fk"]``, ``im["fk0"]``): nothing is recomputed here."""
-        c, mdp, dev, HZ = self.cfg, self.mdp, self.device, self.horizon
-        S0, f0, S, f, phase, origin, xi, xi_n = im["S0"], im["f0"], im["S"], im["f"], im["phase"], im["origin"], im["xi"], im["xi_n"]
-        Ss, As, Aps, Aps2, Fs, Ls, Gs = im["Ss"], im["As"], im["Aps"], im["Aps2"], im["Fs"], im["Ls"], im["Gs"]
-        flat = lambda xs: torch.stack(xs).flatten(0, 1)  # noqa: E731  (H*B, ...)
-        rep = lambda x: x.unsqueeze(0).expand(HZ, *x.shape).flatten(0, 1)  # noqa: E731
-        S_all = tuple(flat([St[i] for St in Ss]) for i in range(6))
-        fk_all = tuple(torch.stack([F_[i] for F_ in im["Fk"]]).flatten(0, 1) for i in range(4))  # kin.forward_all of S_all
-        planned = (torch.stack([p[0] for p in im["Ptgt"][1:]]).flatten(0, 1), torch.stack([p[1] for p in im["Ptgt"][1:]]).flatten(0, 1))
-        eta_rew = im["eta_rew"] if torch.is_tensor(im["eta_rew"]) else torch.tensor(im["eta_rew"], device=dev)
-        qd_start = torch.cat((S0[5].unsqueeze(0), torch.stack([St[5] for St in Ss[:-1]])), 0).flatten(0, 1)
-        r, d, terms = self.reward_term(S_all, qd_start, flat(Fs), rep(phase), rep(origin), flat(As), flat(Aps), flat(Aps2), rep(xi), flat(Ls),
-                                       im["lp_hist"], im["ep0"], planned, eta_rew, HZ, fk_all)  # fmt: skip
-        G1 = torch.stack(Gs[1:]).flatten(0, 1)
-        X1 = self.critic_input(S_all, flat(Fs), rep(phase), rep(origin), rep(xi_n), G1[:, :3], G1[:, 3], fk_all) if c["term_source"] != "analytic" else None
-        d, term_stats = self.apply_term_source(d, X1)  # reference starts only; the goal starts keep the analytic fall
-        r, d = r.view(HZ, B), d.view(HZ, B)
-        alive = self._survival(d, graph)
-        c_t = torch.cat((torch.ones(1, B, device=dev), alive[:-1]), 0)
-        disc = c["gamma"] ** torch.arange(HZ, device=dev, dtype=torch.float32).unsqueeze(-1)
-        J = (disc * c_t * r).sum(0) + (c["gamma"] ** HZ) * alive[-1] * self.value_bound(self.critic(self.critic_input(S, f, phase, origin, xi_n, Gs[-1][:, :3], Gs[-1][:, 3], im["Fk"][-1])), v_max)
-        with torch.no_grad():
-            S_c = tuple(torch.cat((S0[i].unsqueeze(0), torch.stack([St[i].detach() for St in Ss])), 0).flatten(0, 1) for i in range(6))
-            fk_c = tuple(torch.cat((im["fk0"][i].unsqueeze(0), torch.stack([F_[i].detach() for F_ in im["Fk"]])), 0).flatten(0, 1) for i in range(4))  # kin.forward_all of S_c
-            f_c = torch.cat((f0.unsqueeze(0), torch.stack(Fs)), 0).flatten()
-            rep1 = lambda x: x.unsqueeze(0).expand(HZ + 1, *x.shape).flatten(0, 1)  # noqa: E731
-            Gc = torch.stack(Gs).flatten(0, 1)
-            X = self.critic_input(S_c, f_c, rep1(phase), rep1(origin), rep1(xi_n), Gc[:, :3], Gc[:, 3], fk_c).view(HZ + 1, B, -1)
-        terms = {k: v.detach().view(HZ, B).mean() for k, v in terms.items()}
-        terms.update(term_stats)
-        return {"J": J, "X": X, "rews": r.detach(), "dones": d.detach(), "survival": alive[-1].mean().detach(), "terms": terms,
-                "reward": (c_t * r).detach().sum(0).mean() / HZ / mdp.dt, "S_all": S_all, "hard": torch.stack(im["Hard"]).mean()}  # fmt: skip
-
     def _return_goal(self, im: dict, B: int, v_max_goal, graph: bool = False) -> dict:
         """Discounted imagination return of the goal-reaching starts: analytic goal rewards, soft fall termination, Vfs bootstrap. The forward kinematics of the imagined
         states are the ones the imagination computed (``im["Fks"]``, states S_0 .. S_H): nothing is recomputed here."""
@@ -450,12 +466,6 @@ class ACPStage3Runner(ACPRunner):
         return {"J": J, "X": X, "rews": r.detach(), "dones": d.detach(), "survival": alive[-1].mean().detach(), "terms": terms,
                 "reward": (c_t * r).detach().sum(0).mean() / HZ / mdp.dt, "hard": torch.stack(im["Hard"]).mean()}  # fmt: skip
 
-    def _scale(self, J: torch.Tensor, prev: torch.Tensor, has_prev: torch.Tensor) -> torch.Tensor:
-        """Running standard deviation of the regime's discounted return (separate normalization of the two regimes): ``prev`` is the running value (``has_prev``: it exists, else
-        the batch's standard deviation starts it)."""
-        std = J.detach().std().clamp(min=1e-3)
-        m = self.cfg["return_norm_momentum"]
-        return torch.where(has_prev, m * prev + (1 - m) * std, std)
 
     # ------------------------------------------------------------------------------------------------
     def _policy_step(self, x: dict, warm: bool, graph: bool = False) -> dict:
